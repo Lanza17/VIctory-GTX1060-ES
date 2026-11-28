@@ -19,6 +19,18 @@
 
 ---
 
+## 🎬 Demo Real en Vivo (GTX 1060 6 GB · Modo ULTRA POTATO)
+
+<div align="center">
+
+![Gameplay en vivo GTX 1060 6 GB Modo Ultra Potato](docs/demo-gtx1060-ultrapotato.gif)
+
+*Clip real sin cortes ni edición (`00:47–01:05`), recortado de grabación en vivo en una **GTX 1060 6 GB (2016) + Core i5-8400** caminando e interactuando en la prisión (**6–10 FPS reales**, **~2,550 draw calls/frame**, **0 crashes**).*
+
+</div>
+
+---
+
 ## 📸 Capturas Reales en Vivo (GTX 1060 6 GB + Core i5-8400)
 
 Todas las capturas fueron tomadas **en tiempo real** en una **NVIDIA GeForce GTX 1060 6 GB (Pascal GP106)** + **Intel Core i5-8400 (6C/6T)** con el HUD de telemetría nativo activado (sin trucos, sin edición, sin fakes):
