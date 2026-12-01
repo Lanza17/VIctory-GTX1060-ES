@@ -8,6 +8,7 @@
 [![Rust](https://img.shields.io/badge/Rust-AVX2%20Nativo-orange.svg)](#-inicio-rápido-en-3-pasos)
 [![GTX 1060 6GB](https://img.shields.io/badge/Verificado-GTX%201060%206GB%20(2016)%20%7C%2016GB%20RAM-brightgreen.svg)](#benchmarks-reales-verificados)
 [![Idioma](https://img.shields.io/badge/Idioma-Espa%C3%B1ol-red.svg)](#-inicio-rápido-en-3-pasos)
+[![English README](https://img.shields.io/badge/Docs-English%20README-blue.svg)](README_EN.md)
 
 > **Una GPU de hace 10 años —sin Mesh Shaders, sin Ray Tracing, sin DLSS y con apenas 6 GB de VRAM— contra el juego más exigente de la generación.**
 >
