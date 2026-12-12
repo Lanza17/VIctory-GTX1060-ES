@@ -54,7 +54,6 @@ set "LARP_FRAME_GENERATION=3x"
 set "LARP_FG_HUDLESS=1"
 set "LARP_FG_TURN_RESET=8"
 set "LARP_SKIP_SHADOW_MESH=auto"
-set "LARP_FRAME_RATE=60"
 set "LARP_REFLEX=boost"
 set "LARP_PROMPTS=auto"
 set "LARP_FIRST_PERSON=0"
@@ -67,8 +66,7 @@ set "LARP_HEAT_HAZE=0"
 set "LARP_CROWD_DENSITY=0.75"
 set "LARP_TRAFFIC_DENSITY=0.75"
 
-rem AURA integration: Even Pacing + Full-Props Dynamic LOD (NO oculta mesas ni muebles!)
-set "LARP_EVEN_PACING=1"
+rem Keep native presents uncapped for max FPS. Use the Paced60 profile for the 20 FPS grid.
 set "LARP_DYN_LOD=18,23,0.55,0.90"
 
 set "LARP_AMBIENT=0.8"

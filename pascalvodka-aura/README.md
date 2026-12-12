@@ -49,7 +49,7 @@ Integración optimizada para **NVIDIA GeForce GTX 1060 6 GB** (arquitectura Pasc
 7. Elegí tu perfil:
    - **`Jugar-PascalVODKA-2560x1080-Ultrawide.cmd`**: monitor **2560×1080 (21:9)** borderless, FSR 2.4.0 (`0.45`), MVFG 3×, Vanguard v2.2 (GI entrelazado + sombras adaptativas `auto`), Reflex Boost, Full Props.
    - **`Jugar-PascalVODKA-2560x1080-MaxFPS.cmd`**: monitor **2560×1080 (21:9)** máximo rendimiento (FSR `0.38`, `TEXTURE_DETAIL=2`, sombras mesh `all`, GI entrelazado).
-   - **`Jugar-PascalVODKA-GTX1060-1Clic.cmd`**: monitor **16:9** (`1280×720`, FSR `0.67`, MVFG 3×, Vanguard v2.2, Reflex Boost, Full Props).
+   - **`Jugar-PascalVODKA-GTX1060-1Clic.cmd`**: monitor **16:9** (`1280×720`, FSR `0.67`, MVFG 3×, Vanguard v2.2, Reflex Boost, Full Props); leaves native presents uncapped for maximum FPS.
    - **`Jugar-PascalVODKA-GTX1060-Paced60.cmd`**: grilla exacta **`20×3 = 60 FPS`** (`LARP_PACE_FPS=20` + `LARP_EVEN_PACING=1` + Vanguard v2.2).
 
 > **Nota Windows 10 / Windows 11 < 24H2:** cambiá `LARP_AGILITY=0` a `LARP_AGILITY=1` en el `.cmd` para usar el Agility SDK `1.620.2` incluido.
