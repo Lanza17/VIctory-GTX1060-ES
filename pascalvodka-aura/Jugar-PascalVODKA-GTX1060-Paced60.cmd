@@ -52,14 +52,13 @@ set "LARP_FRAME_GENERATION=3x"
 set "LARP_FG_HUDLESS=1"
 set "LARP_FG_TURN_RESET=8"
 set "LARP_SKIP_SHADOW_MESH=auto"
-set "LARP_FRAME_RATE=60"
 set "LARP_DISPLAY_MODE=windowed"
 set "LARP_PROMPTS=kb"
 set "LARP_FIRST_PERSON=0"
 set "LARP_DEPTH_OF_FIELD=0"
 set "LARP_MOTION_BLUR=0"
 
-rem AURA integration: Even Pacing + Dynamic LOD (piso 0.50 sin personajes Playmobil) + tope 12 ms en PSO nuevos
+rem AURA integration: pace the real presents at 20 FPS (20 x 3 MVFG = 60) + Dynamic LOD
 set "LARP_PACE_FPS=20"
 set "LARP_EVEN_PACING=1"
 set "LARP_DYN_LOD=19,23,0.50,0.85"
