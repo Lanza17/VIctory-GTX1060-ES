@@ -170,7 +170,7 @@ index 489250de..403fbfc4 100644
  /// the place's chunks, title addresses and bytes): the 4 KiB pages of the
  /// streaming arena that lie wholly inside the ranges of the loaded
 diff --git a/crates/larp-gpu/src/pager.rs b/crates/larp-gpu/src/pager.rs
-index 17605c81..f9d0b72e 100644
+index 17605c81..49188ac4 100644
 --- a/crates/larp-gpu/src/pager.rs
 +++ b/crates/larp-gpu/src/pager.rs
 @@ -217,6 +217,20 @@ const NVIDIA_WINE_MOST: u64 = 3000 << 20;
@@ -255,7 +255,65 @@ index 17605c81..f9d0b72e 100644
          }
      }
      Some(categories)
-@@ -1737,6 +1775,27 @@ mod tests {
+@@ -1117,8 +1155,17 @@ fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait
+         return;
+     }
+     let epoch = kind.epoch();
++    if !note_refusal(kind, epoch) {
++        return;
++    }
++    kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait);
++}
++
++/// Counts one refusal of `kind` against this thread's streak at `epoch`,
++/// true once the streak is past [`REFUSAL_SPIN_THRESHOLD`].
++fn note_refusal(kind: RefusalKind, epoch: u64) -> bool {
+     let idx = kind.spin_index();
+-    let should_wait = REFUSAL_SPIN.with(|cell| {
++    let past_threshold = REFUSAL_SPIN.with(|cell| {
+         let mut spins = cell.borrow_mut();
+         let spin = &mut spins[idx];
+         if spin.streak == 0 || spin.epoch != epoch {
+@@ -1131,18 +1178,33 @@ fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait
+         }
+     });
+     REFUSAL_SPIN_ACTIVE.set(true);
+-    if !should_wait {
+-        return;
+-    }
+-    kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait);
++    past_threshold
+ }
+ 
+ fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) {
+     backoff_refusal_with_hook(kind, backoff, || {});
+ }
+ 
++/// `LARP_REFUSAL_PARK=1` (or `on`, `true`, `yes`): restore the timed park on
++/// refusal streaks (larpcity/larp#6659). Default off so Windows' 15.6 ms timer
++/// tick does not turn refusal streaks into multi-second freezes in city/swamp.
++fn refusal_park() -> bool {
++    static PARK: OnceLock<bool> = OnceLock::new();
++    *PARK.get_or_init(|| {
++        std::env::var("LARP_REFUSAL_PARK").is_ok_and(|v| {
++            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
++        })
++    })
++}
++
++/// In-game refusal path (larpcity/larp#6659): past the fast burst, yield the
++/// core (`yield_now`) instead of sleeping a Windows 15.6 ms timer tick.
+ fn backoff_refusal(kind: RefusalKind) {
+-    backoff_refusal_with(kind, REFUSAL_BACKOFF);
++    if refusal_park() {
++        backoff_refusal_with(kind, REFUSAL_BACKOFF);
++    } else if note_refusal(kind, kind.epoch()) {
++        std::thread::yield_now();
++    }
+ }
+ 
+ /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of
+@@ -1737,6 +1799,27 @@ mod tests {
          });
      }
  

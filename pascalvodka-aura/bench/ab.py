@@ -37,6 +37,27 @@ QUEUE = re.compile(
 )
 FATAL = re.compile(r"DXGI_ERROR_DEVICE_(?:HUNG|REMOVED|RESET)|0x887a000[567]|device removed|panicked at|fatal runtime error", re.I)
 
+FOLIAGE = {
+    ("adc5c689b0552cc2", "64ea0f3428db6a24"): "foliage_rigid_ms",
+    ("89a622617919c92a", "6539386abadf88c7"): "foliage_skinned_ms",
+}
+
+
+def mesh_times(pipelines, n):
+    """Use listed draw times once. Last stages and queue totals overlap them."""
+    totals = Counter()
+    for key, time in pipelines.items():
+        if not key.startswith("draws: "):
+            continue
+        labels = dict(re.findall(r"\b(mesh|pixel) ([a-f0-9]{16})\b", key.lower()))
+        if "mesh" not in labels:
+            continue
+        totals["mesh_ms"] += time
+        if name := FOLIAGE.get((labels["mesh"], labels.get("pixel"))):
+            totals[name] += time
+            totals["foliage_ms"] += time
+    return {k: round(v / n, 3) for k, v in totals.items()}
+
 
 def fields(line):
     return {k: float(v) if "." in v else int(v) for k, v in PAIR.findall(line)}
@@ -186,7 +207,11 @@ def analyze(path, start, end, timeline=False):
     if gpu_frames:
         def weighted(c):
             return {key: round(value / gpu_frames, 3) for key, value in c.most_common(12)}
+        listed = mesh_times(top_pipelines, gpu_frames)
+        if listed.get("mesh_ms", 0) > gpu_totals.get("mesh-shader_draws", 0) / gpu_frames + 0.1:
+            notes.append("El total mesh por categoría es menor que los draws mesh listados. Revisar etiquetas.")
         report["gpu"] = dict(n=gpu_frames, means=weighted(gpu_totals), top_last_stage_ms_lower_bound=weighted(top_stages),
+                             listed_ms_lower_bound=listed,
                              top_pipelines_ms_lower_bound=weighted(top_pipelines))
     if timeline:
         report.update(periods=periods, snapshots=snapshots)

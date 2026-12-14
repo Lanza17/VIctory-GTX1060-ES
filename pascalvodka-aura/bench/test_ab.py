@@ -42,5 +42,18 @@ class Measurements(unittest.TestCase):
         self.assertIsNone(r["first_500_draws_s"])
         self.assertTrue(r["notes"])
 
+
+    def test_foliage_pairs_cover_both_mesh_labels(self):
+        sample = {
+            "draws: mesh adc5c689b0552cc2 + pixel 64ea0f3428db6a24": 10,
+            "draws: [mesh 89a622617919c92a] + [pixel 6539386abadf88c7]": 5,
+            "draws: mesh 0000000000000000 + pixel 6539386abadf88c7": 2,
+            "draws: vertex 0000000000000000 + pixel 64ea0f3428db6a24": 42,
+            "between lists: after draws: mesh adc5c689b0552cc2 + pixel 64ea0f3428db6a24": 65,
+        }
+        self.assertEqual(ab.mesh_times(sample, 10), dict(mesh_ms=1.7, foliage_ms=1.5,
+                                                         foliage_rigid_ms=1, foliage_skinned_ms=.5))
+        self.assertEqual(ab.mesh_times({}, 10), {})
+
 if __name__ == "__main__":
     unittest.main()

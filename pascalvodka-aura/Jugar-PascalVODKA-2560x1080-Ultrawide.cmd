@@ -1,6 +1,6 @@
 @echo off
 setlocal
-title PascalVODKA v0.8.1 Vanguard v2.9.3 (GTX 1060 6GB) - 2560x1080 Max Fluidez + Anti-Popping + Anti-TDR (MVFG 2x)
+title PascalVODKA v0.8.1 Vanguard v3.0 (GTX 1060 6GB) - 2560x1080 Pantano + Ciudad + Anti-Popping + Anti-TDR (MVFG 2x)
 
 set "ROOT=%~dp0"
 set "GAME=%~1"
@@ -89,7 +89,7 @@ set "LARP_INFLATE_CACHE_MB=1024"
 set "LARP_DSTORAGE_WORKERS=6"
 set "LARP_DSTORAGE_STAGING_MB=128"
 set "LARP_DSTORAGE_CACHE_ZLIB=1"
-set "LARP_DSTORAGE_CACHE_GB=48"
+set "LARP_DSTORAGE_CACHE_GB=64"
 set "LARP_KEPT_MIPS_MB=96"
 set "LARP_THIN_LARGEST_FIRST=1"
 rem Si el juego esta en HDD mecanico, cambia a LARP_DSTORAGE_CACHE_ALL=1 para cachear tambien lecturas Plain:
@@ -120,6 +120,6 @@ echo   Controles: F9 = HUD / F10 = Menu Graficos / F6 = Mouse / F7 = 1ra Persona
 echo ============================================================================
 echo.
 
-rem --card-budget 4850 reserva ~400 MB de colchon VRAM anti-TDR (0x887A0006) en sesiones largas de 6 GB
-"%ROOT%vodka.exe" run "%GAME_EXE%" --execute --console series-s --card-budget 4850
+rem --card-budget 5050 evita thrashing de heaps y deja ~210 MB de colchon VRAM anti-TDR junto con TdrDelay=10s
+"%ROOT%vodka.exe" run "%GAME_EXE%" --execute --console series-s --card-budget 5050
 exit /b %ERRORLEVEL%

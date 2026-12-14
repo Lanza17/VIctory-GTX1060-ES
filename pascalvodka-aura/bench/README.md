@@ -24,3 +24,11 @@ python -B ab.py A.log B.log --start 120 --end 138 --timeline --json
 * Una ventana sin muestras de memoria no permite afirmar que hubo cero rechazos. Los errores del registro no reemplazan la revisión de eventos del controlador de Windows. No subas registros ni capturas al repositorio.
 
 El análisis usa los formatos de [PascalVODKA 0.8.1](https://github.com/CheatoOfficial/pascalvodka/tree/38f857f) y la precaución sobre cargas de dibujo de [su herramienta de comparación](https://github.com/CheatoOfficial/pascalvodka/commit/75b0f2e4).
+
+## Aislar el follaje
+
+En una pasada independiente de diagnóstico usá `LARP_CARD_TIMES=120` y pedí `--json`. El campo `gpu.listed_ms_lower_bound` suma las parejas exactas de mesh y pixel de vegetación rígida y animada de la versión 0.8.1. Cada período se pondera por sus cuadros. Solo aparecen los pases publicados en el registro de los más costosos. Un campo ausente indica que faltan observaciones. Los totales de mesh incluyen el follaje y los tiempos de la última etapa se solapan con esos mismos dibujos.
+
+La categoría global del motor puede indicar cero cuando el identificador del mesh llega sin corchetes. El analizador admite ambos formatos y avisa si detecta una diferencia. Estos datos miden el tiempo del pase completo. Para separar el costo del descarte por alfa harían falta contadores adicionales.
+
+Ejecutá `python -B test_water.py` para comprobar las decisiones de iluminación de la máscara del parche 09 con un modelo independiente de la GPU.
