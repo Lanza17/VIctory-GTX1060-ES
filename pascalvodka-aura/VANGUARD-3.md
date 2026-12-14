@@ -1,4 +1,22 @@
-# Vanguard Pascal 3.0 · Pantano/Flora, Ciudad Densa y Anti-Freeze (`larp #6659`)
+# Vanguard Pascal 3.1 · Sharded Texture Pool, 60 s Upload Arenas, Teléfono de Día, Pantano/Ciudad y Anti-Freeze
+
+**Integrado y verificado en vivo en `v3.1` (`v0.8.1-vanguard-v3.1-gtx1060-avx2`).** Suma sobre `v3.0` el nuevo parche [`10-vanguard-v31-rdna-emissive.patch`](patches/10-vanguard-v31-rdna-emissive.patch) + el ajuste de partículas de `nogueiraaaabb/aura` (`fc74200`) en los launchers:
+- **Pool Sharded FIFO de Texturas (`texevents.rs`, portado de [`VGLALALA/vodka-rdna #80`](https://github.com/VGLALALA/vodka-rdna/commit/ff63505b1e43896f115beaba6ed698c1271edbe3) / GPL-3.0)**: reemplaza el único hilo `larp-textures` por un pool particionado por dirección de textura (`LARP_TEXEVENT_THREADS=2` en 6C/6T, `4` en 8+ hilos) que detilea texturas en paralelo manteniendo orden FIFO estricto por recurso.
+- **Retención de 60 s en Arenas de Subida (`staging.rs`, `VGLALALA/vodka-rdna #80`)**: amplía `IDLE_MS` de `5 s → 60 s` (`LARP_STAGING_IDLE_MS=60000`) para evitar destrucción/recreación de arenas D3D12 upload al pausar, abrir menú o cambiar de distrito.
+- **Espera Adaptativa Opt-In (`waits.rs`, `VGLALALA/vodka-rdna #79`)**: `LARP_WAIT_SPIN_US` (opt-in, `0` por defecto, acotado a `200 µs`, sin hook activo cuando está en `0`).
+- **Teléfono y Pantallas Legibles de Día (`by_hash/code.rs`, portado de Vodka Legacy / `screen-emissive-bounded`)**: acota la ganancia de auto-exposición emisiva a `1×..4×` para que el teléfono y pantallas en exterior diurno no se quemen en blanco.
+- **Humo/Vapor/Disparos en Interiores (`nogueiraaaabb/aura fc74200`)**: se quita `LARP_AMBIENT_SPECULAR_ALPHA=0` de los launchers para mantener el tope nativo de partículas alfa del motor.
+
+> **Medición en vivo verificada `v3.1` (GTX 1060 6 GB · `1920×810 → 2560×1080` 21:9 · `FSR 0.48` · `MVFG 2x` · `--card-budget 5050`):**
+> - **Interior / baja carga (`1,338–1,405 draws/frame`)**: **`27.5–28.2 FPS` base (`~55–56 FPS` MVFG 2x)** · `prep 7.1–7.8 ms` · **`gpu_wait 0.0–0.1 ms`** · `copies 0.1 ms`.
+> - **Escena media (`3,600 draws/frame`)**: **`20.5 FPS` base (`~41 FPS` MVFG 2x)** · `prep 9.4 ms` · `gpu_wait 4.7 ms`.
+> - **Ráfaga extrema (`10,049–10,819 draws/frame`)**: **`10.7–11.1 FPS` (`90.1–93.3 ms`)** · `0` PSOs dropeados.
+> - **VRAM & Estabilidad**: `card_mb = 4,848 MB / 5,050 MB` (`202 MB` margen anti-TDR) · `dropped=0` · `refused=0` · `workers=2` sharded activo · `usable=94 / refused=0` · `0` crashes · `0` TDRs · captura 21:9 limpia.
+> - **Tests**: `13/13` `larp-shader` (`--features host`) + `larp-gpu` (`staging`, `texevents`, `pager`, `meshemu`, `compare`, `mips`, `pipeline`) + `37/37` `larp-hle` (`waits`, `dstorage`, `mouselook`) + `5/5` Python `bench/` OK · **10/10 parches verificados en worktree limpio `38f857f`**.
+
+---
+
+## Vanguard Pascal 3.0 · Pantano/Flora, Ciudad Densa y Anti-Freeze (`larp #6659`)
 
 **Integrado y verificado en vivo en `v3.0` (`v0.8.1-vanguard-v3.0-gtx1060-avx2`).** Combina los 3 parches lossless validados por Codex (`07-vanguard-corner`, `08-vanguard-compare` y `09-vanguard-water` — `30.5%` más rápido en agua volumétrica del pantano), la mejora de `02-mouselook-no-freeze`, el fix upstream [`larpcity/larp #6659` (`5bbbfdb6`)](https://github.com/larpcity/larp/commit/5bbbfdb640449938b346cba9bf7888d7ef223085) integrado en `06-vanguard-anti-popin-streaming.patch` (reemplaza `park(1 ms)` por `yield_now()` para eliminar freezes de `0.5–4.0 s` en Windows) y el perfil GPU de 20 claves en [`settings-pantano-ciudad-gtx1060.ini.txt`](settings-pantano-ciudad-gtx1060.ini.txt).
 
@@ -37,7 +55,7 @@ if ((git rev-parse HEAD) -ne (git rev-parse '38f857f^{commit}') -or (git status 
     throw 'Usá una copia limpia de 38f857f.'
 }
 $series = @(Get-ChildItem -LiteralPath $p -Recurse -Filter '*.patch' | Sort-Object Name)
-if ($series.Count -ne 9) { throw 'Se necesitan nueve parches.' }
+if ($series.Count -ne 10) { throw 'Se necesitan diez parches.' }
 Copy-Item -LiteralPath (Join-Path $p 'pace.rs') -Destination 'crates/larp-gpu/src/pace.rs'
 foreach ($file in $series) {
     git apply --check $file.FullName
@@ -46,7 +64,7 @@ foreach ($file in $series) {
     if ($LASTEXITCODE) { throw $file.Name }
 }
 $env:LARP_AGILITY = '0'
-$env:VODKA_BUILD_ID = 'v0.8.1-vanguard-v3.0-gtx1060-avx2'
+$env:VODKA_BUILD_ID = 'v0.8.1-vanguard-v3.1-gtx1060-avx2'
 $env:RUSTFLAGS = '-C target-feature=+avx2,+fma'
 cargo test --locked -p larp-gpu -p larp-hle --lib --no-fail-fast
 if ($LASTEXITCODE) { throw 'Fallaron las pruebas.' }

@@ -1,6 +1,6 @@
 @echo off
 setlocal
-title PascalVODKA v0.8.1 Vanguard v3.0 (GTX 1060 6GB) - 2560x1080 Pantano + Ciudad + Anti-Popping + Anti-TDR (MVFG 2x)
+title PascalVODKA v0.8.1 Vanguard v3.1 (GTX 1060 6GB) - 2560x1080 Pantano + Ciudad + Sharded Tex + Anti-TDR (MVFG 2x)
 
 set "ROOT=%~dp0"
 set "GAME=%~1"
@@ -56,11 +56,11 @@ set "LARP_FG_TURN_RESET=3"
 set "LARP_SKIP_SHADOW_MESH=all"
 set "LARP_FRAME_RATE=60"
 
-rem Vanguard Pascal v2.9: Iluminacion limpia, noche clara, reflejos controlados
+rem Vanguard Pascal v3.1: Iluminacion limpia, noche clara, reflejos controlados
+rem (Sin LARP_AMBIENT_SPECULAR_ALPHA=0: corrige humo/vapor/disparos blancos en interiores - aura fc74200)
 set "LARP_AMBIENT_TEMPORAL=1"
 set "LARP_EXP_AMBIENT_CLEAN=1"
 set "LARP_AMBIENT_SPECULAR_BOUND=1"
-set "LARP_AMBIENT_SPECULAR_ALPHA=0"
 
 rem NVIDIA Reflex Boost + Post-FX limpios + Prompts auto (KBM/Xbox/PS)
 set "LARP_REFLEX=boost"
@@ -92,6 +92,9 @@ set "LARP_DSTORAGE_CACHE_ZLIB=1"
 set "LARP_DSTORAGE_CACHE_GB=64"
 set "LARP_KEPT_MIPS_MB=96"
 set "LARP_THIN_LARGEST_FIRST=1"
+rem Vanguard v3.1 (vodka-rdna #80): 2 workers sharded FIFO para detiling paralelo + 60s retencion de arenas upload
+set "LARP_TEXEVENT_THREADS=2"
+set "LARP_STAGING_IDLE_MS=60000"
 rem Si el juego esta en HDD mecanico, cambia a LARP_DSTORAGE_CACHE_ALL=1 para cachear tambien lecturas Plain:
 rem set "LARP_DSTORAGE_CACHE_ALL=1"
 
@@ -114,8 +117,8 @@ set "LARP_HITCH_MS=140"
 
 echo.
 echo ============================================================================
-echo   PascalVODKA v0.8.1 Vanguard v2.9 (GTX 1060 6 GB) - ANTI-POPPING + 21:9
-echo   1920x810->2560x1080 FSR 0.62 + World Budgets 100%% + 6 Workers + ZLIB NVMe + MVFG 2x
+echo   PascalVODKA v0.8.1 Vanguard v3.1 (GTX 1060 6 GB) - PANTANO/CIUDAD + 21:9
+echo   1920x810->2560x1080 FSR 0.48 + World Budgets 100%% + Sharded Tex + ZLIB NVMe + MVFG 2x
 echo   Controles: F9 = HUD / F10 = Menu Graficos / F6 = Mouse / F7 = 1ra Persona
 echo ============================================================================
 echo.

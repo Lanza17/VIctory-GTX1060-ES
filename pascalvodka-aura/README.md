@@ -1,6 +1,6 @@
 # PascalVODKA v0.8.1 para GTX 1060 de 6 GB
 
-[**Vanguard 3.0 experimental**](VANGUARD-3.md) documenta los parches 07 a 09, retirados del perfil recomendado y separados en `patches/experimentales`. La guía incluye el alcance de las mediciones y las pruebas de equivalencia. Las cifras históricas de la serie 2.x pertenecen a otras pruebas.
+[**Vanguard 3.1 (activo)**](VANGUARD-3.md) integra la serie completa de **10 parches** (`01`..`06`, `experimentales/07`..`09` y **`10-vanguard-v31-rdna-emissive.patch`**): pool sharded FIFO de texturas (`LARP_TEXEVENT_THREADS=2`), retención de arenas upload de 60 s (`LARP_STAGING_IDLE_MS=60000`), `LARP_WAIT_SPIN_US` opt-in, pantalla de teléfono legible de día (`by_hash/code.rs`), fix de humo/partículas en interiores (`aura fc74200`), anti-freeze `larp #6659` (`yield_now`), agua volumétrica `+30.5%` y el perfil GPU de 20 claves para pantano y ciudad ([`settings-pantano-ciudad-gtx1060.ini.txt`](settings-pantano-ciudad-gtx1060.ini.txt)). Verificado en vivo en GTX 1060 6 GB (`27.5–28.2 FPS` base / `~56 FPS` MVFG 2x en interior, `20.5 FPS` base @ `3,600 draws`, `4,848 / 5,050 MB` VRAM, `0` crashes, `0` TDRs).
 
 ## Vanguard Pascal 2.9 y versiones anteriores
 

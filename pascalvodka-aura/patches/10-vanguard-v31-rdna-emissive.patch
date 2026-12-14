@@ -1,0 +1,427 @@
+diff --git a/crates/larp-gpu/src/staging.rs b/crates/larp-gpu/src/staging.rs
+index 3520092f..c0842081 100644
+--- a/crates/larp-gpu/src/staging.rs
++++ b/crates/larp-gpu/src/staging.rs
+@@ -34,7 +34,20 @@ const ARENA: u64 = 16 << 20;
+ const ARENA_PIECE_MOST: u64 = 4 << 20;
+ /// Maximum number of idle spare arenas retained per [`Staging`] after each sweep (#1403).
+ const MAX_IDLE_ARENAS: usize = 4;
+-const IDLE_MS: u64 = 5_000;
++/// Default idle retention window for spare upload arenas (60 s, avoiding
++/// churn during brief pauses; `LARP_STAGING_IDLE_MS` overrides).
++const IDLE_MS: u64 = 60_000;
++
++fn parse_idle_ms(raw: Option<&str>) -> u64 {
++    raw.and_then(|v| v.trim().parse::<u64>().ok())
++        .map(|ms| ms.clamp(1_000, 600_000))
++        .unwrap_or(IDLE_MS)
++}
++
++fn idle_ms() -> u64 {
++    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
++    *MS.get_or_init(|| parse_idle_ms(std::env::var("LARP_STAGING_IDLE_MS").ok().as_deref()))
++}
+ 
+ /// Upload memory cut for one upload: the CPU writes the piece, and the
+ /// copy of the submission that takes it reads it.
+@@ -73,7 +86,7 @@ impl Usage {
+     }
+ 
+     fn expired(&mut self, finished: u64, now: u64) -> bool {
+-        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
++        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= idle_ms()
+     }
+ }
+ 
+@@ -278,8 +291,21 @@ mod tests {
+         usage.waiting = 0;
+         assert!(!usage.expired(11, 0));
+         assert!(!usage.expired(12, 100));
+-        assert!(!usage.expired(12, 100 + IDLE_MS - 1));
+-        assert!(usage.expired(12, 100 + IDLE_MS));
++        let limit = idle_ms();
++        assert!(!usage.expired(12, 100 + limit - 1));
++        assert!(usage.expired(12, 100 + limit));
++    }
++
++    #[test]
++    fn parse_idle_ms_clamps_and_defaults() {
++        assert_eq!(parse_idle_ms(None), IDLE_MS);
++        assert_eq!(parse_idle_ms(Some("")), IDLE_MS);
++        assert_eq!(parse_idle_ms(Some("bogus")), IDLE_MS);
++        assert_eq!(parse_idle_ms(Some("0")), 1_000);
++        assert_eq!(parse_idle_ms(Some("500")), 1_000);
++        assert_eq!(parse_idle_ms(Some("5000")), 5_000);
++        assert_eq!(parse_idle_ms(Some(" 60000 ")), 60_000);
++        assert_eq!(parse_idle_ms(Some("9999999")), 600_000);
+     }
+ 
+     #[test]
+diff --git a/crates/larp-gpu/src/texevents.rs b/crates/larp-gpu/src/texevents.rs
+index caca65ae..ea9a179e 100644
+--- a/crates/larp-gpu/src/texevents.rs
++++ b/crates/larp-gpu/src/texevents.rs
+@@ -1232,28 +1232,81 @@ fn read_late(late: &Late, by_drain: bool) {
+     }
+ }
+ 
+-/// Hands `late` to the texture thread, started at the first one. Without
+-/// the thread the drain reads it.
++fn texevent_threads_for(logical: usize, raw: Option<&str>) -> usize {
++    if let Some(n) = raw.and_then(|v| v.trim().parse::<usize>().ok()) {
++        return n.clamp(1, 8);
++    }
++    if logical >= 8 {
++        4
++    } else if logical >= 4 {
++        2
++    } else {
++        1
++    }
++}
++
++/// Deterministic shard index for a texture's title address so every [`Late`]
++/// targeting the same texture runs on the same worker in strict FIFO order.
++fn texevent_shard_for(address: u64, shards: usize) -> usize {
++    if shards <= 1 {
++        return 0;
++    }
++    let mixed = (address >> 12) ^ (address >> 24);
++    (mixed as usize) % shards
++}
++
++/// Hands `late` to a small sharded pool of texture worker threads (started on
++/// first use) so distinct streamed textures detile across cores ahead of
++/// submissions while all updates for the same texture stay strictly in-order.
++/// Ported from MrEikka/jaxe, VictoryX-dev/Revive#107 & VGLALALA/vodka-rdna#80 (GPL-3.0-or-later).
+ fn send_late(late: &Arc<Late>) {
+-    static THREAD: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Arc<Late>>>>> = OnceLock::new();
+-    let thread = THREAD.get_or_init(|| {
+-        let (send, receive) = std::sync::mpsc::channel::<Arc<Late>>();
+-        let work = move || {
+-            crate::host::frame_thread();
+-            for late in receive {
+-                read_late(&late, false);
+-            }
+-        };
+-        match std::thread::Builder::new().name("larp-textures".into()).spawn(work) {
+-            Ok(_) => Some(Mutex::new(send)),
+-            Err(e) => {
+-                tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
+-                None
++    struct Shard {
++        queue: Mutex<std::collections::VecDeque<Arc<Late>>>,
++        more: std::sync::Condvar,
++    }
++    static POOL: OnceLock<Vec<Arc<Shard>>> = OnceLock::new();
++    let shards = POOL.get_or_init(|| {
++        let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
++        let raw = std::env::var("LARP_TEXEVENT_THREADS").ok();
++        let count = texevent_threads_for(logical, raw.as_deref());
++        let mut shards = Vec::with_capacity(count);
++        for i in 0..count {
++            let shard = Arc::new(Shard {
++                queue: Mutex::new(std::collections::VecDeque::new()),
++                more: std::sync::Condvar::new(),
++            });
++            let s = shard.clone();
++            let work = move || {
++                crate::host::frame_thread();
++                loop {
++                    let next = {
++                        let mut q = s.queue.lock().unwrap_or_else(|e| e.into_inner());
++                        loop {
++                            if let Some(item) = q.pop_front() {
++                                break item;
++                            }
++                            q = s.more.wait(q).unwrap_or_else(|e| e.into_inner());
++                        }
++                    };
++                    read_late(&next, false);
++                }
++            };
++            match std::thread::Builder::new().name(format!("larp-textures-{i}")).spawn(work) {
++                Ok(_) => shards.push(shard),
++                Err(e) if shards.is_empty() => {
++                    tracing::warn!("texture events: no texture thread, the drains read the textures' bytes: {e}");
++                    return Vec::new();
++                }
++                Err(_) => break,
+             }
+         }
++        tracing::info!(workers = shards.len(), "texture events: sharded texture worker pool started (LARP_TEXEVENT_THREADS)");
++        shards
+     });
+-    if let Some(send) = thread {
+-        let _ = send.lock().unwrap_or_else(|e| e.into_inner()).send(late.clone());
++    if !shards.is_empty() {
++        let shard = &shards[texevent_shard_for(late.address, shards.len())];
++        shard.queue.lock().unwrap_or_else(|e| e.into_inner()).push_back(late.clone());
++        shard.more.notify_one();
+     }
+ }
+ 
+@@ -5764,4 +5817,21 @@ mod arena_tests {
+         assert!(!ahead(Some(ARENA), 0, true), "one is being made");
+         assert!(!ahead(Some(0), SPARES - 1, true), "one is being made");
+     }
++
++    #[test]
++    fn texevent_pool_sizing_and_per_texture_sharding() {
++        assert_eq!(super::texevent_threads_for(2, None), 1);
++        assert_eq!(super::texevent_threads_for(4, None), 2);
++        assert_eq!(super::texevent_threads_for(8, None), 4);
++        assert_eq!(super::texevent_threads_for(16, None), 4);
++        assert_eq!(super::texevent_threads_for(16, Some("1")), 1);
++        assert_eq!(super::texevent_threads_for(16, Some("99")), 8);
++        assert_eq!(super::texevent_threads_for(16, Some("0")), 1);
++        // Same texture address always routes to the exact same worker shard.
++        let s1 = super::texevent_shard_for(0x1234_5000, 4);
++        let s2 = super::texevent_shard_for(0x1234_5000, 4);
++        assert_eq!(s1, s2);
++        assert!(s1 < 4);
++        assert_eq!(super::texevent_shard_for(0x1234_5000, 1), 0);
++    }
+ }
+diff --git a/crates/larp-hle/src/modules/waits.rs b/crates/larp-hle/src/modules/waits.rs
+index 7728db6a..0b0ee080 100644
+--- a/crates/larp-hle/src/modules/waits.rs
++++ b/crates/larp-hle/src/modules/waits.rs
+@@ -2,8 +2,22 @@
+ //! title noted for the frame's waits (`larp_gpu::framewaits`): its
+ //! polls sleep where its render thread ends a frame and where one of its
+ //! pools has run out, and only the place tells those apart.
++//!
++//! The `LARP_WAIT_SPIN_US` setting lets title-imported non-alertable single-object waits poll briefly
++//! before blocking; opt-in by default (`0`), and capped at 200 µs.
++//! Ported from MrEikka/jaxe, VictoryX-dev/Revive#106 & VGLALALA/vodka-rdna#79 (GPL-3.0-or-later).
+ #![allow(non_snake_case)]
+ 
++use std::hint::spin_loop;
++use std::sync::OnceLock;
++use std::time::{Duration, Instant};
++
++use windows_sys::Win32::Foundation::{HANDLE, WAIT_TIMEOUT};
++use windows_sys::Win32::System::Threading::{
++    WaitForSingleObject as host_wait_for_single_object,
++    WaitForSingleObjectEx as host_wait_for_single_object_ex,
++};
++
+ use crate::{HleModule, hle_export, runtime};
+ 
+ /// `Sleep(ms)`: the return address is the place, and it is on the stack
+@@ -22,10 +36,171 @@ extern "system" fn sleep_from(ms: u32, caller: usize) {
+     larp_gpu::framewaits::title_sleep(place, ms, || unsafe { windows_sys::Win32::System::Threading::Sleep(ms) });
+ }
+ 
++/// Maximum spin window accepted from the environment.
++const MAX_WAIT_SPIN_US: u32 = 200;
++
++/// Poll cadence while the title's wait is in its short spin window.
++const WAIT_POLL_INTERVAL: Duration = Duration::from_micros(1);
++
++/// Opt-in by default (`0`); set `LARP_WAIT_SPIN_US=<us>` (e.g. `50`) to enable.
++fn default_wait_spin_us(_logical_threads: usize) -> u32 {
++    0
++}
++
++/// Parse the spin window, falling back to `default_us` when unset and 0 on malformed values.
++fn parse_wait_spin_us(raw: Option<&str>, default_us: u32) -> u32 {
++    match raw {
++        None => default_us.min(MAX_WAIT_SPIN_US),
++        Some(value) if value.trim().is_empty() => default_us.min(MAX_WAIT_SPIN_US),
++        Some(value) => value
++            .trim()
++            .parse::<u32>()
++            .unwrap_or(0)
++            .min(MAX_WAIT_SPIN_US),
++    }
++}
++
++/// The spin window is fixed at module initialization, before title imports are resolved.
++fn wait_spin_us() -> u32 {
++    static SPIN_US: OnceLock<u32> = OnceLock::new();
++    *SPIN_US.get_or_init(|| {
++        let raw = std::env::var("LARP_WAIT_SPIN_US").ok();
++        parse_wait_spin_us(raw.as_deref(), default_wait_spin_us(0))
++    })
++}
++
++/// Poll a waitable object briefly before making the requested blocking wait.
++#[inline]
++fn wait_with_spin(timeout_ms: u32, spin_us: u32, mut wait: impl FnMut(u32) -> u32) -> u32 {
++    if timeout_ms == 0 || spin_us == 0 {
++        return wait(timeout_ms);
++    }
++
++    let deadline = Instant::now() + Duration::from_micros(u64::from(spin_us));
++    let mut first_poll = true;
++    loop {
++        if !first_poll && Instant::now() >= deadline {
++            break;
++        }
++        first_poll = false;
++
++        let result = wait(0);
++        if result != WAIT_TIMEOUT {
++            return result;
++        }
++
++        let now = Instant::now();
++        if now >= deadline {
++            break;
++        }
++
++        let next_poll = now + WAIT_POLL_INTERVAL;
++        while {
++            let now = Instant::now();
++            now < next_poll && now < deadline
++        } {
++            spin_loop();
++        }
++    }
++
++    wait(timeout_ms)
++}
++
++/// Alertable waits are passed straight through so APC delivery remains the host API's responsibility.
++#[inline]
++fn wait_ex_with_spin(
++    timeout_ms: u32,
++    spin_us: u32,
++    alertable: i32,
++    mut wait: impl FnMut(u32, i32) -> u32,
++) -> u32 {
++    if alertable != 0 {
++        return wait(timeout_ms, alertable);
++    }
++
++    wait_with_spin(timeout_ms, spin_us, |timeout| wait(timeout, alertable))
++}
++
++extern "system" fn WaitForSingleObject(handle: HANDLE, timeout_ms: u32) -> u32 {
++    wait_with_spin(timeout_ms, wait_spin_us(), |timeout| unsafe {
++        host_wait_for_single_object(handle, timeout)
++    })
++}
++
++extern "system" fn WaitForSingleObjectEx(handle: HANDLE, timeout_ms: u32, alertable: i32) -> u32 {
++    wait_ex_with_spin(
++        timeout_ms,
++        wait_spin_us(),
++        alertable,
++        |timeout, alertable| unsafe { host_wait_for_single_object_ex(handle, timeout, alertable) },
++    )
++}
++
+ pub(crate) fn module() -> HleModule {
++    let mut exports = vec![hle_export!(Sleep)];
++    if wait_spin_us() != 0 {
++        exports.push(hle_export!(WaitForSingleObject));
++        exports.push(hle_export!(WaitForSingleObjectEx));
++    }
++
+     HleModule {
+         name: "waits",
+         dlls: &["kernel32.dll", "kernelbase.dll", "api-ms-win-core-synch-*"],
+-        exports: vec![hle_export!(Sleep)],
++        exports,
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
++
++    #[test]
++    fn spin_setting_is_opt_in_and_bounded() {
++        assert_eq!(default_wait_spin_us(8), 0);
++        assert_eq!(default_wait_spin_us(12), 0);
++        assert_eq!(default_wait_spin_us(32), 0);
++
++        assert_eq!(parse_wait_spin_us(None, 0), 0);
++        assert_eq!(parse_wait_spin_us(None, 50), 50);
++        assert_eq!(parse_wait_spin_us(Some(""), 50), 50);
++        assert_eq!(parse_wait_spin_us(Some("0"), 50), 0);
++        assert_eq!(parse_wait_spin_us(Some(" 50 "), 0), 50);
++        assert_eq!(parse_wait_spin_us(Some("200"), 0), 200);
++        assert_eq!(parse_wait_spin_us(Some("201"), 0), MAX_WAIT_SPIN_US);
++        assert_eq!(parse_wait_spin_us(Some("not-a-number"), 50), 0);
++    }
++
++    #[test]
++    fn signaled_poll_result_is_returned_without_a_second_wait() {
++        let mut calls = Vec::new();
++        let result = wait_with_spin(100, 50, |timeout| {
++            calls.push(timeout);
++            WAIT_OBJECT_0
++        });
++        assert_eq!(result, WAIT_OBJECT_0);
++        assert_eq!(calls, [0]);
++    }
++
++    #[test]
++    fn zero_timeout_is_not_extended_by_the_spin_window() {
++        let mut calls = Vec::new();
++        let result = wait_with_spin(0, 50, |timeout| {
++            calls.push(timeout);
++            WAIT_TIMEOUT
++        });
++        assert_eq!(result, WAIT_TIMEOUT);
++        assert_eq!(calls, [0]);
++    }
++
++    #[test]
++    fn alertable_waits_bypass_polling() {
++        let mut calls = Vec::new();
++        let result = wait_ex_with_spin(25, 50, 1, |timeout, alertable| {
++            calls.push((timeout, alertable));
++            WAIT_OBJECT_0
++        });
++        assert_eq!(result, WAIT_OBJECT_0);
++        assert_eq!(calls, [(25, 1)]);
+     }
+ }
+diff --git a/crates/larp-shader/src/emit/by_hash/code.rs b/crates/larp-shader/src/emit/by_hash/code.rs
+index fc17dc40..dca9239c 100644
+--- a/crates/larp-shader/src/emit/by_hash/code.rs
++++ b/crates/larp-shader/src/emit/by_hash/code.rs
+@@ -1653,12 +1653,12 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
+             0xFA00_0000, // 163c
+             0x7E38_0284, // 1640 v_mov_b32 v28, 4 (the title's)
+             0xBF8C_C07F, // 1644 s_waitcnt lgkmcnt(0)
+-            0x9009_8106, // 1648 s_lshr_b32 s9, s6, 1
+-            0x8006_0906, // 164c s_add_u32 s6, s6, s9
+-            0x8086_FF06, // 1650 s_sub_u32 s6, s6, lit(0x24400000): L^1.5/512
+-            0x2440_0000, // 1654
+-            0x8506_0680, // 1658 s_cselect_b32 s6, 0, s6
+-            0x8486_0706, // 165c s_max_u32 s6, s6, s7
++            0x8186_FF06, // 1648 s_sub_i32 s6, s6, lit(12.0): bounded daylight screen gain (1x..4x)
++            0x4140_0000, // 164c
++            0x8406_8006, // 1650 s_max_i32 s6, s6, 0
++            0x8306_FF06, // 1654 s_min_i32 s6, s6, lit(0x01000000): clamp to +2 exponent bits (4x)
++            0x0100_0000, // 1658
++            0x8006_0607, // 165c s_add_u32 s6, s7, s6: (1/L) * clamp(L/12, 1, 4)
+             0x0E20_2606, // 1660 v_mul_legacy_f32 v16, s6, v19 (the title's at 0x1648)
+             0x0E22_2806, // 1664 v_mul_legacy_f32 v17, s6, v20
+             0x0E24_2C06, // 1668 v_mul_legacy_f32 v18, s6, v22
+@@ -1686,12 +1686,12 @@ const POPS_NOTHING_TO_WAIT_FOR: &[u32] = &[
+         every_host: true,
+         words: &[
+             0xBF8C_C07F, // 176c s_waitcnt lgkmcnt(0)
+-            0x9009_8106, // 1770 s_lshr_b32 s9, s6, 1
+-            0x8006_0906, // 1774 s_add_u32 s6, s6, s9
+-            0x8086_FF06, // 1778 s_sub_u32 s6, s6, lit(0x24400000): L^1.5/512
+-            0x2440_0000, // 177c
+-            0x8506_0680, // 1780 s_cselect_b32 s6, 0, s6
+-            0x8486_0706, // 1784 s_max_u32 s6, s6, s7
++            0x8186_FF06, // 1770 s_sub_i32 s6, s6, lit(12.0): bounded daylight screen gain (1x..4x)
++            0x4140_0000, // 1774
++            0x8406_8006, // 1778 s_max_i32 s6, s6, 0
++            0x8306_FF06, // 177c s_min_i32 s6, s6, lit(0x01000000): clamp to +2 exponent bits (4x)
++            0x0100_0000, // 1780
++            0x8006_0607, // 1784 s_add_u32 s6, s7, s6: (1/L) * clamp(L/12, 1, 4)
+             0x0E26_2606, // 1788 v_mul_legacy_f32 v19, s6, v19 (the title's at 0x1770)
+             0x0E28_2806, // 178c v_mul_legacy_f32 v20, s6, v20
+             0x0E2C_2C06, // 1790 v_mul_legacy_f32 v22, s6, v22
