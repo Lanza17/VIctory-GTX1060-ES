@@ -1,0 +1,27 @@
+# Perfil Vanguard v3.0 para data\7952987A\settings.ini (seccion [untested])
+# Optimiza flora del pantano (alpha transmission, sombras de hojas/pasto, arboles, barro),
+# agua y niebla volumetrica, y fillrate de ciudad densa (teselado, POM, particulas, sombras locales)
+# en GTX 1060 6 GB SIN tocar iluminacion global, reflejos, cielo ni LOD de edificios.
+#
+# Copiar/reemplazar estas 20 lineas dentro de la seccion [untested] de tu settings.ini:
+
+local_shadow_quality = low
+particle_quality = low
+subsurface_scatter_quality = low
+tessellation = low
+volumetrics_quality = low
+water_quality = low
+alpha_transmission = low
+deepsurface_quality = low
+fur_display_quality = low
+hair_simulation_quality = low
+pom_quality = low
+shadow_alpha_shadow_quality = low
+shadow_grass_shadows = low
+tree_quality = low
+tree_tessellation_enabled = off
+volumetrics_lighting_quality = low
+water_lighting_quality = low
+water_simulation_quality = low
+water_surface_wave_sim_quality = low
+water_tessellation_quality = low

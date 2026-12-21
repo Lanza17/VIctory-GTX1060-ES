@@ -10,7 +10,7 @@
 //! dictionary that stands in for blocks -1 to -255) and the residuals of the
 //! endpoints and indices against them. The models, the index rank tables,
 //! the BC7 control codes and the dictionaries are constants of the format,
-//! kept in `bcpack-tables.bin` beside this file ([`Tables::builtin`]).
+//! supplied at build time to [`Tables::builtin`] (see docs/asset-policy.md).
 
 use std::fmt;
 
@@ -122,14 +122,15 @@ impl Reader<'_> {
 }
 
 impl Tables {
-    /// The tables VIctory ships with.
+    /// The tables resolved at build time.
     pub fn builtin() -> Result<Tables, Error> {
         Tables::builtin_with(false)
     }
 
     /// [`Tables::builtin`], with the three decoder fixes if `fixes`.
     pub fn builtin_with(fixes: bool) -> Result<Tables, Error> {
-        Tables::parse_with(include_bytes!("bcpack-tables.bin"), fixes)
+        let tables: &[u8; TABLES_SIZE] = include_bytes!(concat!(env!("OUT_DIR"), "/bcpack-tables.bin"));
+        Tables::parse_with(tables, fixes)
     }
 
     /// [`Tables::parse_with`] without the fixes.

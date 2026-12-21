@@ -1,0 +1,276 @@
+diff --git a/crates/larp-hle/src/modules/dstorage.rs b/crates/larp-hle/src/modules/dstorage.rs
+index 0f84d548..76ee9c2c 100644
+--- a/crates/larp-hle/src/modules/dstorage.rs
++++ b/crates/larp-hle/src/modules/dstorage.rs
+@@ -230,11 +230,34 @@ extern "system" fn create_queue(
+     )
+ }
+ 
++/// Optional minimum staging buffer size in bytes (`LARP_DSTORAGE_STAGING_MB`, 32..=512 MiB).
++/// Prevents high-speed driving bursts from starving on the console's 32 MiB staging ceiling.
++fn staging_floor_bytes() -> u64 {
++    static FLOOR: OnceLock<u64> = OnceLock::new();
++    *FLOOR.get_or_init(|| {
++        std::env::var("LARP_DSTORAGE_STAGING_MB")
++            .ok()
++            .and_then(|v| v.trim().parse::<u64>().ok())
++            .filter(|&mb| mb > 0)
++            .map_or(0, |mb| mb.clamp(32, 512) << 20)
++    })
++}
++
+ /// The title asks for 32 MiB and stops if this fails.
+ extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
+-    tracing::debug!(size, "dstorage: staging buffer size");
++    let floor = staging_floor_bytes();
++    let effective = u64::from(size).max(floor);
++    if effective > u64::from(size) {
++        tracing::info!(
++            title_mb = u64::from(size) >> 20,
++            effective_mb = effective >> 20,
++            "dstorage: staging buffer raised via LARP_DSTORAGE_STAGING_MB"
++        );
++    } else {
++        tracing::debug!(size, "dstorage: staging buffer size");
++    }
+     if let Some(scheduler) = scheduler() {
+-        scheduler.lock().staging = u64::from(size);
++        scheduler.lock().staging = effective;
+     }
+     S_OK
+ }
+@@ -528,7 +551,7 @@ fn scheduler() -> Option<&'static Scheduler> {
+                     next_id: 0,
+                     next_seq: 0,
+                     staged: 0,
+-                    staging: STAGING,
++                    staging: STAGING.max(staging_floor_bytes()),
+                     starved: false,
+                     blocked: None,
+                     clock: [0; 4],
+@@ -555,14 +578,22 @@ fn scheduler() -> Option<&'static Scheduler> {
+                 |n| n.clamp(1, 64),
+             );
+         let started = (0..workers)
+-            .filter(|i| {
++            .filter(|&i| {
+                 std::thread::Builder::new()
+                     .name(format!("dstorage {i}"))
+-                    .spawn(|| work(scheduler))
++                    .spawn(move || work(scheduler, i))
+                     .is_ok()
+             })
+             .count();
+-        tracing::debug!(workers = started, "dstorage: workers");
++        let normal = started.min(NORMAL_PRIORITY_WORKERS);
++        let burst = started.saturating_sub(normal);
++        tracing::info!(
++            workers = started,
++            normal,
++            burst_below_normal = burst,
++            staging_mb = STAGING.max(staging_floor_bytes()) >> 20,
++            "dstorage: workers started"
++        );
+         #[cfg(feature = "diagnostics")]
+         larp_gpu::on_report(stats::report);
+     });
+@@ -594,17 +625,28 @@ fn depth_now() -> (usize, usize) {
+         .fold((0, 0), |(w, r), l| (w + l.reads.len(), r + l.running.len()))
+ }
+ 
++/// First 3 workers stay at NORMAL priority so world streaming and audio never starve;
++/// additional burst workers (3..N) run at BELOW_NORMAL so high-speed driving can use
++/// all CPU cores for decompression whenever render/deferred threads leave headroom.
++const NORMAL_PRIORITY_WORKERS: usize = 3;
++
+ /// A worker: runs the next read of the most deserving queue.
+-fn work(scheduler: &'static Scheduler) {
++fn work(scheduler: &'static Scheduler, worker_index: usize) {
+     crate::modules::placement::bind_background_ecores(true);
+     #[cfg(windows)]
+-    // SAFETY: pseudo-handle is valid for the current thread; keep decompression at NORMAL
+-    // so Windows never starves world/map streaming behind game threads on 6C/12T CPUs (#185),
+-    // while audio workers stay protected at HIGHEST / TIME_CRITICAL.
++    // SAFETY: pseudo-handle is valid for the current thread; keep baseline workers at NORMAL
++    // so Windows never starves world/map streaming behind game threads, while extra burst
++    // workers run at BELOW_NORMAL to eliminate high-speed driving pop-in without hurting
++    // frame pacing on 6C/6T CPUs.
+     unsafe {
++        let priority = if worker_index < NORMAL_PRIORITY_WORKERS {
++            windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL
++        } else {
++            windows_sys::Win32::System::Threading::THREAD_PRIORITY_BELOW_NORMAL
++        };
+         windows_sys::Win32::System::Threading::SetThreadPriority(
+             windows_sys::Win32::System::Threading::GetCurrentThread(),
+-            windows_sys::Win32::System::Threading::THREAD_PRIORITY_NORMAL,
++            priority,
+         );
+     }
+     let mut lanes = scheduler.lock();
+@@ -1238,19 +1280,43 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
+         // at the failed request (runs amd-C and amd-C2, seconds after the
+         // world's first frame). It is read beside and copied in: our copy
+         // faults into the guard like the title's own writes.
+-        let bytes = if options & MEMORY_SOURCE == 0 {
+-            Some(read_file_bytes(request)?)
+-        } else {
+-            None
+-        };
+-        return stats::timed(Phase::Write, || {
+-            into_destination(request, into, size, |out| {
+-                if let Some(data) = &bytes {
+-                    out.copy_from_slice(data);
+-                    return Ok(size);
+-                }
+-                read_into(request, out).map(|()| size)
++        if options & MEMORY_SOURCE == 0 {
++            let wanted = if store::cache_all() {
++                store::wanted(request, file_id(request))
++            } else {
++                None
++            };
++            if let Some(stored) = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.get())) {
++                let data = stored.bytes();
++                let n = data.len().min(size);
++                return stats::timed(Phase::Write, || {
++                    into_destination(request, into, size, |out| {
++                        out[..n].copy_from_slice(&data[..n]);
++                        Ok(n)
++                    })
++                })
++                .map(|()| Served::Stored)
++                .map_err(|hr| fail(hr, "copying"));
++            }
++            let data = read_file_bytes(request)?;
++            let kept = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.keep(&data)));
++            let res = stats::timed(Phase::Write, || {
++                into_destination(request, into, size, |out| {
++                    out.copy_from_slice(&data);
++                    Ok(size)
++                })
+             })
++            .map(|()| Served::Plain)
++            .map_err(|hr| fail(hr, "copying"));
++            if res.is_ok()
++                && let (Some(wanted), Some(kept)) = (wanted, kept)
++            {
++                wanted.put(kept);
++            }
++            return res;
++        }
++        return stats::timed(Phase::Write, || {
++            into_destination(request, into, size, |out| read_into(request, out).map(|()| size))
+         })
+         .map(|()| Served::Plain)
+         .map_err(|hr| fail(hr, "copying"));
+diff --git a/crates/larp-hle/src/modules/dstorage/inflate_cache.rs b/crates/larp-hle/src/modules/dstorage/inflate_cache.rs
+index c18e6a39..049f681f 100644
+--- a/crates/larp-hle/src/modules/dstorage/inflate_cache.rs
++++ b/crates/larp-hle/src/modules/dstorage/inflate_cache.rs
+@@ -197,6 +197,29 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry, HRE
+     // No lock held during I/O, decoding or copying to the title. Cache only
+     // successful results, and never remember uninitialised destination tails.
+     Some((|| {
++        // Optional persistent NVMe ZLIB tier (LARP_DSTORAGE_CACHE_ZLIB=1):
++        // on RAM cache miss for file-backed requests, check the NVMe decoded store
++        // before paying CPU zlib inflation, and persist newly inflated chunks for
++        // zero-CPU revisits across districts and sessions.
++        let wanted = if !memory && super::store::cache_zlib() {
++            super::store::wanted(request, super::file_id(request))
++        } else {
++            None
++        };
++        if let Some(stored) = wanted
++            .as_ref()
++            .and_then(|w| super::stats::timed(super::Phase::Store, || w.get()))
++        {
++            let bytes = stored.bytes();
++            let n = bytes.len().min(size as usize);
++            let decoded = Arc::new(bytes[..n].to_vec());
++            bucket
++                .lock()
++                .unwrap_or_else(|e| e.into_inner())
++                .insert(key, decoded.clone(), limit);
++            return Ok(Entry::Decoded(decoded));
++        }
++
+         let compressed = super::unpacked_source(request, 0)?;
+         let mut data = vec![0; size as usize];
+         // #820/#827: a decoder may have written part of a block when it
+@@ -208,6 +231,12 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry, HRE
+         };
+         data.truncate(n);
+ 
++        if let Some(wanted) = wanted
++            && let Some(kept) = super::stats::timed(super::Phase::Store, || wanted.keep(&data))
++        {
++            wanted.put(kept);
++        }
++
+         let decoded = Arc::new(data);
+         bucket
+             .lock()
+diff --git a/crates/larp-hle/src/modules/dstorage/store.rs b/crates/larp-hle/src/modules/dstorage/store.rs
+index aaa456d1..49cd02d9 100644
+--- a/crates/larp-hle/src/modules/dstorage/store.rs
++++ b/crates/larp-hle/src/modules/dstorage/store.rs
+@@ -547,12 +547,55 @@ pub(crate) struct Wanted<'a> {
+     file: &'a FileId,
+ }
+ 
++/// `LARP_DSTORAGE_CACHE_ALL=1`: also cache ZLIB-only and Plain file reads
++/// in the NVMe dstorage store. Intended for setups where game `.rpf` files
++/// live on a mechanical HDD while `LARP_CACHE_DIR` is on an SSD/NVMe.
++pub(crate) fn cache_all() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = std::env::var_os("LARP_DSTORAGE_CACHE_ALL")
++            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"));
++        if on {
++            tracing::info!(
++                "dstorage store: HDD->NVMe full-tier caching enabled (ZLIB + Plain + BCPack) via LARP_DSTORAGE_CACHE_ALL=1"
++            );
++        }
++        on
++    })
++}
++
++/// `LARP_DSTORAGE_CACHE_ZLIB=1`: also persist decoded ZLIB world/map/geometry
++/// packs in the NVMe dstorage store (in addition to BCPack) without duplicating
++/// already-uncompressed Plain reads. Also enabled automatically by `LARP_DSTORAGE_CACHE_ALL=1`.
++pub(crate) fn cache_zlib() -> bool {
++    static ON: OnceLock<bool> = OnceLock::new();
++    *ON.get_or_init(|| {
++        let on = cache_all()
++            || std::env::var_os("LARP_DSTORAGE_CACHE_ZLIB").is_some_and(|v| {
++                v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true")
++            });
++        if on && !cache_all() {
++            tracing::info!(
++                "dstorage store: persistent NVMe ZLIB+BCPack caching enabled via LARP_DSTORAGE_CACHE_ZLIB=1"
++            );
++        }
++        on
++    })
++}
++
+ /// The store's interest in a request: a BCPack request (with or without
+ /// zlib) from a file the store can tell apart, while the store is open.
+-/// zlib alone is not stored: its inflate is a small part of the requests'
+-/// time, and a hit would read more bytes than the source it saves.
++/// With `LARP_DSTORAGE_CACHE_ZLIB=1`, ZLIB-only world/map/geometry requests
++/// are cached too (skipping CPU zlib inflation on NVMe revisits).
++/// With `LARP_DSTORAGE_CACHE_ALL=1`, Plain file reads are cached as well so
++/// slow HDD sources promote automatically to the SSD cache.
+ pub(crate) fn wanted<'a>(request: &Request, file: Option<&'a FileId>) -> Option<Wanted<'a>> {
+-    if request.options & BCPACK == 0 {
++    let is_bcpack = request.options & BCPACK != 0;
++    let is_zlib = request.options & ZLIB != 0;
++    if !is_bcpack && !(is_zlib && cache_zlib()) && !cache_all() {
++        return None;
++    }
++    if request.source_size == 0 {
+         return None;
+     }
+     match STATE.load(Acquire) {

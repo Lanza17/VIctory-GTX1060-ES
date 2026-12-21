@@ -1,31 +1,26 @@
-﻿diff --git a/crates/larp-hle/src/mouselook.rs b/crates/larp-hle/src/mouselook.rs
-index d525beb..3fd6ccd 100644
+diff --git a/crates/larp-hle/src/mouselook.rs b/crates/larp-hle/src/mouselook.rs
+index a20889d2..e6ac4a0a 100644
 --- a/crates/larp-hle/src/mouselook.rs
 +++ b/crates/larp-hle/src/mouselook.rs
-@@ -53,10 +53,14 @@ const HUD_SHOP_MENU: u32 = 0x4ce0_2008;
- const DEFAULT_SENS: f32 = 0.0015;
- /// Counts older than this when the look runs again are dropped: the
- /// cameras did not run (a map, a cut-scene), and the camera must not jump.
--const STALE_US: u64 = 100_000;
-+/// Raised from 100 ms to 1.5 s so slow frames / streaming hitches on Pascal
-+/// GPUs (e.g. GTX 1060 6 GB) never discard live mouse camera motion.
-+const STALE_US: u64 = 1_500_000;
+@@ -56,7 +56,9 @@ const DEFAULT_SENS: f32 = 0.0015;
+ const STALE_US: u64 = 100_000;
  /// If `look_pull` has not run for this long while captured in-world, the title
  /// has locked the gameplay camera (e.g. hotwiring, lockpicking, fishing).
 -const MINIGAME_LOCK_US: u64 = 250_000;
-+/// Raised from 250 ms to 2.0 s so 250-1200 ms shader-compile hitches never
-+/// falsely trip minigame stick routing and freeze 1:1 mouse camera look.
++/// Raised to 2.0 s so pipeline/streaming hitches on GTX 1060 never misclassify
++/// gameplay as a locked minigame camera.
 +const MINIGAME_LOCK_US: u64 = 2_000_000;
- 
+
  /// Two `i32` mouse counters packed into one `AtomicU64` so `(dx, dy)` are
  /// always accumulated and drained as an indivisible pair without diagonal tearing.
-@@ -480,6 +484,13 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
+@@ -504,6 +506,14 @@ pub fn set_captured(hwnd: *mut std::ffi::c_void, on: bool) {
          }
          return;
      }
 +    if !was {
-+        // Fresh capture (focus regained, F6/F10 closed): clear any stale lock
-+        // and force raw-input re-registration if on the fallback window pump.
++        // Re-entering capture (F6 / Alt+Tab / menu exit): clear any stale lock
++        // state and force raw-input re-registration if needed so camera look
++        // always resumes immediately.
 +        LOOK_LOCKED_BY_BLOCK.store(false, Ordering::Relaxed);
 +        RAW_WINDOW.store(0, Ordering::Relaxed);
 +        LAST_LOOK_US.store(now_us(), Ordering::Relaxed);
@@ -33,30 +28,74 @@ index d525beb..3fd6ccd 100644
      let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
      // SAFETY: a window of this process; plain queries and a clip.
      unsafe {
-@@ -626,11 +637,24 @@ fn start_raw_input_thread() {
-                 RAW_THREAD_ACTIVE.store(true, Ordering::Release);
-                 let _ = tx.send(Ok(()));
-                 let mut msg: MSG = unsafe { std::mem::zeroed() };
-+                let mut reacquire_count: u32 = 0;
-                 // SAFETY: blocking message loop dedicated solely to our hidden raw-input window.
+@@ -546,8 +556,8 @@ unsafe extern "system" fn raw_wndproc(
+ /// instead of being batched behind the title's once-per-frame `PeekMessageA`
+ /// pump (which caused periodic zero-delta stalls and double-delta camera jumps
+ /// at locked frame rates). About once a second it checks the mouse is still
+-/// registered to its window, and hands back to the game window path and exits
+-/// if another component registered it later.
++/// registered to its window. During capture it tries to recover lost input.
++/// Otherwise it yields to the later registration and the game window path.
+ fn start_raw_input_thread() {
+     static STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+     if !raw_thread_enabled() {
+@@ -654,6 +664,21 @@ fn start_raw_input_thread() {
                  while unsafe { GetMessageW(&mut msg, hwnd, 0, 0) } > 0 {
                      if msg.message == WM_TIMER && msg.wParam == RAW_OWNER_TIMER {
--                        if !raw_mouse_still_ours(hwnd) {
--                            break;
-+                        if !raw_mouse_still_ours(hwnd) && CAPTURED.load(Ordering::Relaxed) {
-+                            // Self-heal: re-register raw mouse input instead of exiting forever
-+                            // if an overlay, borderless resize, or Windows event took ownership.
-+                            let ok = unsafe {
-+                                RegisterRawInputDevices(&rid, 1, size_of::<RAWINPUTDEVICE>() as u32)
-+                            } != 0;
-+                            reacquire_count = reacquire_count.saturating_add(1);
-+                            if reacquire_count <= 5 || reacquire_count % 20 == 0 {
-+                                tracing::info!(
-+                                    ok,
-+                                    count = reacquire_count,
-+                                    "mouse aiming: re-acquired raw mouse input on dedicated thread"
-+                                );
+                         if !raw_mouse_still_ours(hwnd) {
++                            // Never compete with another component outside capture.
++                            // During active gameplay, recover a lost registration.
++                            if !CAPTURED.load(Ordering::Relaxed) {
++                                break;
 +                            }
++                            let reclaim = RAWINPUTDEVICE {
++                                usUsagePage: 0x01,
++                                usUsage: 0x02,
++                                dwFlags: RIDEV_INPUTSINK,
++                                hwndTarget: hwnd,
++                            };
++                            if unsafe { RegisterRawInputDevices(&reclaim, 1, size_of::<RAWINPUTDEVICE>() as u32) } != 0 {
++                                tracing::info!("mouse aiming: reclaimed raw mouse input on dedicated thread");
++                                continue;
++                            }
+                             break;
                          }
                          continue;
-                     }
+@@ -758,15 +783,15 @@ fn raw_mouse_still_ours(ours: *mut std::ffi::c_void) -> bool {
+     match mouse_owner(&devices, ours) {
+         MouseOwner::Ours => return true,
+         MouseOwner::Other(0) => tracing::warn!(
+-            "mouse aiming: another component took the raw mouse input (registered without a target window); the dedicated raw-input thread stops, falling back to game window pump"
++            "mouse aiming: another component took the raw mouse input (registered without a target window)"
+         ),
+         MouseOwner::Other(hwnd) => tracing::warn!(
+             target_window = format_args!("{hwnd:#x}"),
+             class = %window_class(hwnd),
+-            "mouse aiming: another component took the raw mouse input; the dedicated raw-input thread stops, falling back to game window pump"
++            "mouse aiming: another component took the raw mouse input"
+         ),
+         MouseOwner::Unregistered => tracing::warn!(
+-            "mouse aiming: the raw mouse input was unregistered by another component; the dedicated raw-input thread stops, falling back to game window pump"
++            "mouse aiming: the raw mouse input was unregistered by another component"
+         ),
+     }
+     false
+@@ -1939,6 +1964,18 @@ mod tests {
+         super::start_raw_input_thread();
+         assert!(super::RAW_THREAD_ACTIVE.load(Ordering::Acquire), "raw-input thread did not start");
+         let theirs = message_window();
++        let devices = registered_raw_devices().unwrap();
++        let initial = devices.iter().find(|d| d.usUsagePage == 1 && d.usUsage == 2).unwrap().hwndTarget;
++        assert_ne!(initial, theirs);
++        super::CAPTURED.store(true, Ordering::Relaxed);
++        assert!(register_mouse(theirs, RIDEV_INPUTSINK));
++        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
++        while mouse_owner(&registered_raw_devices().unwrap(), initial) != MouseOwner::Ours {
++            assert!(std::time::Instant::now() < until, "lost mouse input during capture");
++            std::thread::sleep(std::time::Duration::from_millis(50));
++        }
++        super::CAPTURED.store(false, Ordering::Relaxed);
++        assert!(super::RAW_THREAD_ACTIVE.load(Ordering::Acquire));
+         assert!(register_mouse(theirs, RIDEV_INPUTSINK));
+         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+         while super::RAW_THREAD_ACTIVE.load(Ordering::Acquire) {

@@ -1,0 +1,343 @@
+diff --git a/crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp b/crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp
+index 8b8a20ba..a4dfe5b7 100644
+--- a/crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp
++++ b/crates/larp-gpu/d3d12ma/D3D12MemAlloc.cpp
+@@ -4880,8 +4880,11 @@ bool BlockMetadata_TLSF::CreateAllocationRequest(
+     else
+         sizeForNextList += smallSizeStep;
+ 
+-    UINT32 nextListIndex = 0;
+-    UINT32 prevListIndex = 0;
++    // larp #3700: m_ListsCount, not 0 as released (VulkanMemoryAllocator 59734bb / #343).
++    // FindFreeBlock leaves the index alone when no list of a larger size class holds a block;
++    // starting at 0 walked every free block of a full heap on every refused texture placement.
++    UINT32 nextListIndex = m_ListsCount;
++    UINT32 prevListIndex = m_ListsCount;
+     Block* nextListBlock = NULL;
+     Block* prevListBlock = NULL;
+ 
+diff --git a/crates/larp-gpu/src/mips.rs b/crates/larp-gpu/src/mips.rs
+index 489250de..403fbfc4 100644
+--- a/crates/larp-gpu/src/mips.rs
++++ b/crates/larp-gpu/src/mips.rs
+@@ -3045,7 +3045,7 @@ fn read_level(handle: u64, level: u32, detail: bool) -> Result<CpuImage, String>
+                 }
+                 // SAFETY: the upload memory's mapping holds each footprint
+                 // (the buffer is kept under the lock held here).
+-                let bytes = unsafe { tight(u.base, &at, plan.rows, plan.row_bytes) };
++                let bytes = unsafe { tight_upload(u.base, &at, plan.rows, plan.row_bytes) };
+                 add(IMAGES_UPLOAD, 1);
+                 Ok(Got::Image(plan.image(bytes)))
+             }
+@@ -3227,6 +3227,76 @@ fn plan(shape: &Shape, hosted: &Hosted, level: u32) -> Option<Plan> {
+     })
+ }
+ 
++/// Packs unsent rows directly from the write-combined upload mapping (larpcity/larp#6555).
++///
++/// # Safety
++/// `base` holds every footprint in `parts`, the rows are immutable for the
++/// duration of the read, and the upload producer's writes are ordered before
++/// this call.
++unsafe fn tight_upload(
++    base: *const u8,
++    parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
++    rows: u32,
++    row_bytes: u32,
++) -> Vec<u8> {
++    #[cfg(target_arch = "x86_64")]
++    if row_bytes >= 32
++        && std::arch::is_x86_feature_detected!("avx2")
++        && parts.iter().all(|(_, f)| {
++            base.wrapping_add(f.Offset as usize).addr().is_multiple_of(32)
++                && f.Footprint.RowPitch.is_multiple_of(32)
++        })
++    {
++        // SAFETY: AVX2 is available and every row starts on a 32-byte boundary.
++        return unsafe { tight_upload_avx2(base, parts, rows, row_bytes) };
++    }
++    // SAFETY: the caller guarantees every footprint is mapped and immutable.
++    unsafe { tight(base, parts, rows, row_bytes) }
++}
++
++#[cfg(target_arch = "x86_64")]
++#[target_feature(enable = "avx2")]
++unsafe fn tight_upload_avx2(
++    base: *const u8,
++    parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
++    rows: u32,
++    row_bytes: u32,
++) -> Vec<u8> {
++    use std::arch::x86_64::{_mm_mfence, _mm256_storeu_si256, _mm256_stream_load_si256};
++
++    let (rows, row_bytes) = (rows as usize, row_bytes as usize);
++    let capacity = parts
++        .iter()
++        .map(|(_, f)| f.Footprint.Depth as usize * rows * row_bytes)
++        .sum();
++    let mut out = Vec::with_capacity(capacity);
++
++    // SAFETY: the MIPS lock hand-off orders the producer's writes; MFENCE
++    // drains pending write-combined stores before MOVNTDQA reads them.
++    // Each aligned vector stays within its row; the scalar tail completes it.
++    unsafe {
++        _mm_mfence();
++        for (_, f) in parts {
++            let pitch = f.Footprint.RowPitch as usize;
++            for row in 0..f.Footprint.Depth as usize * rows {
++                let src = base.add(f.Offset as usize + row * pitch);
++                let end = row_bytes - row_bytes % 32;
++                let dst = out.spare_capacity_mut().as_mut_ptr().cast::<u8>();
++                for at in (0..end).step_by(32) {
++                    _mm256_storeu_si256(
++                        dst.add(at).cast(),
++                        _mm256_stream_load_si256(src.add(at).cast()),
++                    );
++                }
++                std::ptr::copy_nonoverlapping(src.add(end), dst.add(end), row_bytes - end);
++                out.set_len(out.len() + row_bytes);
++            }
++        }
++        _mm_mfence();
++    }
++    out
++}
++
+ /// The pieces `parts` (footprints from `base`) as one plain image: per
+ /// piece, per depth slice, `rows` rows of `row_bytes`.
+ ///
+@@ -3246,6 +3316,62 @@ unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRI
+     out
+ }
+ 
++#[cfg(test)]
++mod upload_row_tests {
++    use super::*;
++
++    #[test]
++    fn upload_rows_keep_slice_order_and_exclude_padding() {
++        #[repr(align(32))]
++        struct Mapped([u8; 512]);
++        let mapped = Mapped(std::array::from_fn(|i| (i ^ (i >> 4)) as u8));
++        for (offset, pitch) in [(32, 96), (33, 96), (32, 97)] {
++            let footprint = |at| D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
++                Offset: at as u64,
++                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
++                    RowPitch: pitch as u32,
++                    Depth: 2,
++                    ..Default::default()
++                },
++                ..Default::default()
++            };
++            let parts = [(5, footprint(256 + offset)), (1, footprint(offset))];
++            for width in [31, 32, 49, 64, 81] {
++                // SAFETY: both footprints hold two rows wholly inside the mapping.
++                let got = unsafe { tight_upload(mapped.0.as_ptr(), &parts, 1, width) };
++                let expected: Vec<_> = [
++                    256 + offset,
++                    256 + offset + pitch,
++                    offset,
++                    offset + pitch,
++                ]
++                .into_iter()
++                .flat_map(|at| {
++                    let at = at as usize;
++                    mapped.0[at..at + width as usize].iter().copied()
++                })
++                .collect();
++                assert_eq!(
++                    got,
++                    expected,
++                    "offset={offset}, pitch={pitch}, width={width}"
++                );
++
++                #[cfg(target_arch = "x86_64")]
++                if offset == 32
++                    && pitch == 96
++                    && width == 81
++                    && std::arch::is_x86_feature_detected!("avx2")
++                {
++                    // SAFETY: the CPU supports AVX2 and the mapped rows are 32-byte aligned.
++                    let avx2 = unsafe { tight_upload_avx2(mapped.0.as_ptr(), &parts, 1, width) };
++                    assert_eq!(avx2, expected);
++                }
++            }
++        }
++    }
++}
++
+ /// At the end of a place on this thread (`crate::streamed::placed`, with
+ /// the place's chunks, title addresses and bytes): the 4 KiB pages of the
+ /// streaming arena that lie wholly inside the ranges of the loaded
+diff --git a/crates/larp-gpu/src/pager.rs b/crates/larp-gpu/src/pager.rs
+index 17605c81..49188ac4 100644
+--- a/crates/larp-gpu/src/pager.rs
++++ b/crates/larp-gpu/src/pager.rs
+@@ -217,6 +217,20 @@ const NVIDIA_WINE_MOST: u64 = 3000 << 20;
+ /// after it has set the budgets and has read the pool's for nothing but
+ /// that call's arguments, and no hand-out comes before it. A budget is a
+ /// multiple of 64 KiB. A target at or above the native pool changes nothing.
++/// `LARP_KEEP_WORLD_BUDGETS`: when enabled (default on, set `0`/`off`/`false` to disable),
++/// `scale_categories` scales only category 0 (streamed textures, which live in VRAM) and keeps
++/// categories 1..9 (world/map, geometry, buildings, roads, vehicles, collisions, animations —
++/// ~417 MiB total in system RAM) at 100% of their native Xbox Series S budgets so high-speed
++/// driving does not evict world geometry and cause pop-in on 6-8 GB GPUs.
++fn keep_world_budgets() -> bool {
++    static KEEP: OnceLock<bool> = OnceLock::new();
++    *KEEP.get_or_init(|| {
++        !std::env::var_os("LARP_KEEP_WORLD_BUDGETS").is_some_and(|v| {
++            v == "0" || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("false")
++        })
++    })
++}
++
+ fn lower_categories() {
+     let asked = ASKED.load(Relaxed) & !0xFFFF;
+     let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
+@@ -240,15 +254,22 @@ fn lower_categories() {
+         );
+         return;
+     }
++    let keep_world = keep_world_budgets();
+     // SAFETY: init is paused in the pager's open, before any hand-out;
+     // the resolved counters and ten categories are live title memory.
+-    let Some(categories) = (unsafe { scale_categories(t, asked) }) else { return };
++    let Some(categories) = (unsafe { scale_categories_with(t, asked, keep_world) }) else { return };
+     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
++    let world_note = if keep_world {
++        "; world/geometry categories 1..9 kept at 100% native (LARP_KEEP_WORLD_BUDGETS=1)"
++    } else {
++        ""
++    };
+     tracing::info!(
+-        "streamed memory: the native total pool stays {} MB; category target {} MB ({}), category budgets from {} MB to {} MB",
++        "streamed memory: the native total pool stays {} MB; category target {} MB ({}){}, category budgets from {} MB to {} MB",
+         own >> 20,
+         asked >> 20,
+         source,
++        world_note,
+         mb(0),
+         mb(1)
+     );
+@@ -260,7 +281,20 @@ fn lower_categories() {
+ /// # Safety
+ /// The title's counters and category array are live and init is paused
+ /// before any streaming worker can use them.
++#[cfg_attr(not(test), allow(dead_code))]
+ unsafe fn scale_categories(t: &Title, asked: u64) -> Option<[[u64; 2]; CATEGORIES]> {
++    // SAFETY: forwarded from caller.
++    unsafe { scale_categories_with(t, asked, false) }
++}
++
++/// Lowers category targets; when `keep_world` is true, only category 0 (VRAM textures)
++/// is scaled down while categories 1..9 (RAM-backed world/geometry/map/vehicle/collision
++/// streaming budgets, ~417 MiB total) stay at 100% native console budgets.
++///
++/// # Safety
++/// The title's counters and category array are live and init is paused
++/// before any streaming worker can use them.
++unsafe fn scale_categories_with(t: &Title, asked: u64, keep_world: bool) -> Option<[[u64; 2]; CATEGORIES]> {
+     // SAFETY: the caller provides the native total pool counter.
+     let own = unsafe { (t.budget as *const u64).read_volatile() };
+     if asked == 0 || own == 0 || asked >= own {
+@@ -274,8 +308,12 @@ unsafe fn scale_categories(t: &Title, asked: u64) -> Option<[[u64; 2]; CATEGORIE
+         // them before a hand-out.
+         unsafe {
+             c[0] = at.read_volatile();
+-            c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
+-            at.write_volatile(c[1]);
++            if keep_world && i > 0 {
++                c[1] = c[0];
++            } else {
++                c[1] = ((u128::from(c[0]) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF;
++                at.write_volatile(c[1]);
++            }
+         }
+     }
+     Some(categories)
+@@ -1117,8 +1155,17 @@ fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait
+         return;
+     }
+     let epoch = kind.epoch();
++    if !note_refusal(kind, epoch) {
++        return;
++    }
++    kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait);
++}
++
++/// Counts one refusal of `kind` against this thread's streak at `epoch`,
++/// true once the streak is past [`REFUSAL_SPIN_THRESHOLD`].
++fn note_refusal(kind: RefusalKind, epoch: u64) -> bool {
+     let idx = kind.spin_index();
+-    let should_wait = REFUSAL_SPIN.with(|cell| {
++    let past_threshold = REFUSAL_SPIN.with(|cell| {
+         let mut spins = cell.borrow_mut();
+         let spin = &mut spins[idx];
+         if spin.streak == 0 || spin.epoch != epoch {
+@@ -1131,18 +1178,33 @@ fn backoff_refusal_with_hook(kind: RefusalKind, backoff: Duration, on_enter_wait
+         }
+     });
+     REFUSAL_SPIN_ACTIVE.set(true);
+-    if !should_wait {
+-        return;
+-    }
+-    kind.wait_timeout_with_hook(epoch, backoff, on_enter_wait);
++    past_threshold
+ }
+ 
+ fn backoff_refusal_with(kind: RefusalKind, backoff: Duration) {
+     backoff_refusal_with_hook(kind, backoff, || {});
+ }
+ 
++/// `LARP_REFUSAL_PARK=1` (or `on`, `true`, `yes`): restore the timed park on
++/// refusal streaks (larpcity/larp#6659). Default off so Windows' 15.6 ms timer
++/// tick does not turn refusal streaks into multi-second freezes in city/swamp.
++fn refusal_park() -> bool {
++    static PARK: OnceLock<bool> = OnceLock::new();
++    *PARK.get_or_init(|| {
++        std::env::var("LARP_REFUSAL_PARK").is_ok_and(|v| {
++            matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes")
++        })
++    })
++}
++
++/// In-game refusal path (larpcity/larp#6659): past the fast burst, yield the
++/// core (`yield_now`) instead of sleeping a Windows 15.6 ms timer tick.
+ fn backoff_refusal(kind: RefusalKind) {
+-    backoff_refusal_with(kind, REFUSAL_BACKOFF);
++    if refusal_park() {
++        backoff_refusal_with(kind, REFUSAL_BACKOFF);
++    } else if note_refusal(kind, kind.epoch()) {
++        std::thread::yield_now();
++    }
+ }
+ 
+ /// In place of `xmem_pager_alloc_resource_map(cmds, map)`: every chunk of
+@@ -1737,6 +1799,27 @@ mod tests {
+         });
+     }
+ 
++    #[test]
++    fn category_scaling_keeps_world_categories_at_native_budgets() {
++        const MIB: u64 = 1 << 20;
++        with_map_pool(3977 * MIB, 2, |t, _| {
++            let original = [1029, 96, 100, 80, 100, 16, 8, 16, 1, 0].map(|mb| mb * MIB);
++            let mut categories = original;
++            let title = Title { categories: (&raw mut categories) as usize, ..*t.0 };
++            // SAFETY: isolated live counters and category array, no workers.
++            let changed = unsafe { scale_categories_with(&title, 1753 * MIB, true) }.unwrap();
++            // Category 0 (VRAM textures) scales down to protect 6 GB GPUs.
++            assert!(categories[0] < original[0]);
++            assert_eq!(changed[0], [original[0], categories[0]]);
++            // Categories 1..9 (world/geometry/map/vehicles/collisions) remain 100% native.
++            for i in 1..CATEGORIES {
++                assert_eq!(categories[i], original[i]);
++                assert_eq!(changed[i], [original[i], original[i]]);
++            }
++            assert_eq!(t.budget(), 3977 * MIB);
++        });
++    }
++
+     #[test]
+     fn category_scaling_leaves_default_and_nonreducing_targets_alone() {
+         const MIB: u64 = 1 << 20;

@@ -1,5 +1,5 @@
 diff --git a/crates/larp-gpu/src/ambient.rs b/crates/larp-gpu/src/ambient.rs
-index 698cb97..d13dccb 100644
+index 698cb97..57681f8 100644
 --- a/crates/larp-gpu/src/ambient.rs
 +++ b/crates/larp-gpu/src/ambient.rs
 @@ -649,7 +649,7 @@ fn shade() -> [f32; 2] {
@@ -24,7 +24,7 @@ index 698cb97..d13dccb 100644
  [numthreads(8, 8, 1)]
  void gather(uint3 at : SV_DispatchThreadID, uint li : SV_GroupIndex) {
 -    bool inside = at.x < PX && at.y < PY;
-+    uint py = gather_phase == 0 ? at.y : (at.y * 2 + (gather_phase - 1));
++    uint py = at.y;
 +    bool inside = at.x < PX && py < PY;
      float2 size = float2(width, height);
 -    uint2 q = min(at.xy, uint2(PX - 1, PY - 1));
@@ -68,27 +68,38 @@ index 698cb97..d13dccb 100644
  }
  #endif
  
-@@ -942,14 +945,17 @@ void raise(uint3 at : SV_DispatchThreadID) {
+@@ -940,18 +943,24 @@ void raise(uint3 at : SV_DispatchThreadID) {
+     float open = 1.0;
+     float px = min(radius * size.y / (2.0 * tan_y * c.z), 128.0);
      float noise = frac(52.9829189 * frac(dot(float2(p), float2(0.06711056, 0.00583715))));
-     if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
+-    if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
++    int taps = gather_phase == 0 ? 12 : (c.z < 25.0 ? 8 : (c.z < 80.0 ? 4 : 0));
++    float max_z = gather_phase == 0 ? 400.0 : 80.0;
++    if (taps > 0 && strength > 0.0 && px >= 1.5 && c.z < max_z) {
          float sum = 0.0;
+-        const int N = 12;
+-        for (int i = 0; i < N; i++) {
 +        float inv_r2 = 1.0 / (radius * radius);
-         const int N = 12;
-         for (int i = 0; i < N; i++) {
++        float inv_taps = 1.0 / float(taps);
++        [loop]
++        for (int i = 0; i < taps; i++) {
              float a = i * 2.399963 + noise * 6.2831853;
 -            float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
 +            float sa, ca;
 +            sincos(a, sa, ca);
-+            float2 o = float2(ca, sa) * (sqrt((i + 0.5) / N) * px);
++            float2 o = float2(ca, sa) * (sqrt((float(i) + 0.5) * inv_taps) * px);
              float3 v = seen(p + int2(round(o)), size) - c;
              float vv = dot(v, v);
              float over = dot(v, n) - 0.004 * c.z - 0.005;
 -            sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
 +            sum += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv * inv_r2);
          }
-         open = saturate(1.0 - strength * 2.0 * sum / N);
+-        open = saturate(1.0 - strength * 2.0 * sum / N);
++        open = saturate(1.0 - strength * 2.0 * sum * inv_taps);
      }
-@@ -1039,7 +1045,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
+     float3 found;
+     if (constant > 0.0) {
+@@ -1039,7 +1048,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
  
  /// The passes' root constants (the `Set` cbuffer of [`SOURCE`]), and the
  /// places in them of the band's top and floor (`most`, `least`).
@@ -97,16 +108,15 @@ index 698cb97..d13dccb 100644
  const MOST: usize = 9;
  const LEAST: usize = 13;
  
-@@ -1541,6 +1547,25 @@ fn gathered_for(views: &Views, ask: bool) -> bool {
+@@ -1541,6 +1550,24 @@ fn gathered_for(views: &Views, ask: bool) -> bool {
      false
  }
  
-+/// `LARP_AMBIENT_TEMPORAL=1`: enables Vanguard Pascal temporal interlacing for
-+/// the ambient GI stand-in:
-+/// 1) `gather` updates even rows on even frames and odd rows on odd frames
-+///    (20x6 instead of 20x12 threadgroups every frame -> 50% less N-body GPU
-+///    work with zero frametime sawtooth and full 2x2 bilateral continuity),
-+/// 2) `Role::Radiance` capture runs on even frames once `KEPT` is initialized.
++/// `LARP_AMBIENT_TEMPORAL=1`: enables Vanguard Pascal GI fast path:
++/// 1) Distance-adaptive SSAO in `raise` (8 taps <25m, 4 taps 25-80m, 0 >=80m),
++/// 2) `Miss`/`Resolve` single-gather deduplication + Pascal SFU `rsqrt`/`sincos`,
++/// 3) `Role::Radiance` capture runs on even frames once `KEPT` is initialized.
++/// (`gather` always updates all 90 rows to avoid horizontal banding on smooth walls/skin.)
 +fn temporal_interlace() -> bool {
 +    static ON: OnceLock<bool> = OnceLock::new();
 +    *ON.get_or_init(|| {
@@ -123,7 +133,7 @@ index 698cb97..d13dccb 100644
  /// After the title's program of that role, in `list` with the program's view
  /// heap set. Replaces the list's compute root signature and pipeline; false
  /// if it recorded nothing.
-@@ -1549,6 +1574,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
+@@ -1549,6 +1576,11 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
      if exp_ambient_clean() && is_small_secondary_viewport(views.size) {
          return false;
      }
@@ -135,12 +145,12 @@ index 698cb97..d13dccb 100644
      let Some(pass) = pass() else {
          return false;
      };
-@@ -1602,6 +1632,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
+@@ -1602,6 +1634,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
      words[16] = calm().to_bits();
      words[17] = knee().to_bits();
      words[18] = night().to_bits();
 +    let (gather_phase, gather_gy) = if temporal && GATHERED.load(Ordering::Relaxed) {
-+        (1u32 + ((frame_idx as u32) & 1), 6u32)
++        (1u32, 12u32)
 +    } else {
 +        (0u32, 12u32)
 +    };
@@ -148,7 +158,7 @@ index 698cb97..d13dccb 100644
      let l = &list.list;
      // SAFETY: an open list with the heap of the views set; the title's
      // program has just used both views, so their textures are in the states
-@@ -1627,11 +1663,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
+@@ -1627,11 +1665,10 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
              }
              Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
              Role::Resolve => {
@@ -162,7 +172,7 @@ index 698cb97..d13dccb 100644
                  }
                  run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
              }
-@@ -1643,7 +1678,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
+@@ -1643,7 +1680,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                  // and gather made the same points (~1 ms on a GTX 1080).
                  if !gathered_for(views, true) {
                      run(&pass.place, 8, 9, 1);
@@ -172,10 +182,10 @@ index 698cb97..d13dccb 100644
                  }
                  run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
 diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
-index ef8887b..67c9822 100644
+index d21480f..d714d9d 100644
 --- a/crates/larp-gpu/src/draw.rs
 +++ b/crates/larp-gpu/src/draw.rs
-@@ -2035,14 +2035,70 @@ fn inc_dispatched() {
+@@ -2076,14 +2076,70 @@ fn inc_dispatched() {
  /// ([`State::far_shadow_mesh`]).
  static SHADOW_LEFT_OUT: AtomicU64 = AtomicU64::new(0);
  
@@ -248,7 +258,7 @@ index ef8887b..67c9822 100644
          let keep = match v.as_str() {
              "" | "0" | "off" | "false" | "none" => None,
              "1" | "on" | "true" | "far" | "near" | "smart" => Some(2),
-@@ -2052,12 +2108,17 @@ fn far_shadow_keep() -> Option<u32> {
+@@ -2093,12 +2149,17 @@ fn far_shadow_keep() -> Option<u32> {
          match keep {
              Some(keep) => tracing::info!(keep, "shadows: the sun's far cascades left out for mesh draws (LARP_SKIP_SHADOW_MESH)"),
              None if !matches!(v.as_str(), "" | "0" | "off" | "false" | "none") => {
@@ -268,16 +278,3 @@ index ef8887b..67c9822 100644
  }
  
  /// The frame line's part for [`SHADOW_LEFT_OUT`], if any are left out.
-diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
-index 30bbc1f..805dba3 100644
---- a/crates/larp-gpu/src/host.rs
-+++ b/crates/larp-gpu/src/host.rs
-@@ -14462,6 +14462,7 @@ impl Meter {
-         let fps = frames / elapsed.as_secs_f64();
-         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
-         let draws = (drawn - self.drawn) as f64 / frames;
-+        crate::draw::update_adaptive_shadow(fps, draws);
-         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
-         // Of a frame, ms preparing submissions and ms waiting for the GPU.
-         let [cpu, gpu] = [0, 1].map(|i| {
-

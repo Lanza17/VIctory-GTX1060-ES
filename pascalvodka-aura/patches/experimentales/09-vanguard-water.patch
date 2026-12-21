@@ -1,0 +1,19 @@
+diff --git a/shaders/replace/1aa247ed3653b616.compute.hlsl b/shaders/replace/1aa247ed3653b616.compute.hlsl
+index 630f6e02..1c65d4c1 100644
+--- a/shaders/replace/1aa247ed3653b616.compute.hlsl
++++ b/shaders/replace/1aa247ed3653b616.compute.hlsl
+@@ -138,9 +138,12 @@ bool slice_lit(Buffer<float4> cells, uint first)
+ {
+     uint bits = cell_word(cells, first);
+     if (bits == 0u) return false;
++    // A missing bit makes the original loop return true, regardless of
++    // the preceding words. Only a full mask needs the twelve-word scan.
++    [branch]
++    if ((bits & 0xfffu) != 0xfffu) return true;
+     for (uint i = 0u; i < 12u; i++) {
+-        uint w = ((bits >> i) & 1u) != 0u ? cell_word(cells, first + i + 1u) : 0u;
+-        if (w == 0u) return true;
++        if (cell_word(cells, first + i + 1u) == 0u) return true;
+     }
+     return ((bits >> 12u) & 1u) != 0u && cell_word(cells, first + 13u) != 0u;
+ }

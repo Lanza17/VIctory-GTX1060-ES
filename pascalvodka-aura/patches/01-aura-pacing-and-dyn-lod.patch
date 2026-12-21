@@ -1,8 +1,57 @@
-﻿diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
-index 30bbc1f..54bb370 100644
+diff --git a/Cargo.toml b/Cargo.toml
+index 61d133a3..7b47f07b 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -35,7 +35,7 @@ object = { version = "0.41.0", default-features = false, features = ["read_core"
+ windows-sys = "0.61.2"
+ windows = "0.62.2"
+ windows-core = "0.62.2"
+-blake3 = "1.8.7"
++blake3 = { version = "1.8.7", features = ["prefer_intrinsics"] }
+ memchr = "2.8.3"
+ # x86-64 instruction decoding, for the loader's search of title code (MIT).
+ iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info"] }
+diff --git a/crates/larp-gpu/d3d12ma/seh_guard.c b/crates/larp-gpu/d3d12ma/seh_guard.c
+index 4c9bdea3..53465010 100644
+--- a/crates/larp-gpu/d3d12ma/seh_guard.c
++++ b/crates/larp-gpu/d3d12ma/seh_guard.c
+@@ -40,6 +40,7 @@ static int filter(EXCEPTION_POINTERS *ep, LarpCompilerFault *fault) {
+
+ // Only the COM call is protected. Descriptors, cache and error handling
+ // stay in the caller. A fault may leave a partially initialized output.
++#if defined(_MSC_VER)
+ #define GUARDED_CREATE(name, device_type, desc_type, method)                     \
+     HRESULT name(device_type *device, const desc_type *desc, REFIID iid,        \
+                  void **out, LarpCompilerFault *fault) {                        \
+@@ -50,6 +51,15 @@ static int filter(EXCEPTION_POINTERS *ep, LarpCompilerFault *fault) {
+             return E_FAIL;                                                     \
+         }                                                                      \
+     }
++#else
++#define GUARDED_CREATE(name, device_type, desc_type, method)                     \
++    HRESULT name(device_type *device, const desc_type *desc, REFIID iid,        \
++                 void **out, LarpCompilerFault *fault) {                        \
++        (void)fault;                                                           \
++        (void)filter;                                                          \
++        return method(device, desc, iid, out);                                 \
++    }
++#endif
+
+ GUARDED_CREATE(larp_guard_compute, ID3D12Device, D3D12_COMPUTE_PIPELINE_STATE_DESC,
+                ID3D12Device_CreateComputePipelineState)
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index f69792e1..7e12c93f 100644
 --- a/crates/larp-gpu/src/host.rs
 +++ b/crates/larp-gpu/src/host.rs
-@@ -15088,6 +15088,7 @@ impl Host {
+@@ -15209,6 +15209,7 @@ impl Meter {
+         let fps = frames / elapsed.as_secs_f64();
+         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
+         let draws = (drawn - self.drawn) as f64 / frames;
++        crate::draw::update_adaptive_shadow(fps, draws);
+         (self.since, self.frames, self.drawn) = (std::time::Instant::now(), 0, drawn);
+         // Of a frame, ms preparing submissions and ms waiting for the GPU.
+         let [cpu, gpu] = [0, 1].map(|i| {
+@@ -15848,6 +15849,7 @@ impl Host {
              {
                  let _zone = larp_tracy::zone!("swap chain Present");
                  let called = std::time::Instant::now();
@@ -11,10 +60,10 @@ index 30bbc1f..54bb370 100644
                      crate::xefg::before_present();
                  }
 diff --git a/crates/larp-gpu/src/lib.rs b/crates/larp-gpu/src/lib.rs
-index 99924b2..c54c409 100644
+index 2dfff123..07d301a2 100644
 --- a/crates/larp-gpu/src/lib.rs
 +++ b/crates/larp-gpu/src/lib.rs
-@@ -63,6 +63,7 @@ pub mod ffx;
+@@ -64,6 +64,7 @@ pub mod ffx;
  pub mod fsr;
  pub mod xess;
  pub mod xefg;
@@ -23,13 +72,13 @@ index 99924b2..c54c409 100644
  pub mod capture;
  pub mod console;
 diff --git a/crates/larp-hle/src/settings.rs b/crates/larp-hle/src/settings.rs
-index ad4deec..b22fcc3 100644
+index 2e9c8830..be2ab4eb 100644
 --- a/crates/larp-hle/src/settings.rs
 +++ b/crates/larp-hle/src/settings.rs
-@@ -701,6 +701,33 @@ fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
+@@ -782,6 +782,33 @@ fn draw_scale_value(opts: &[Opt]) -> Option<f64> {
          .and_then(Opt::written)
  }
- 
+
 +/// Scales ONLY distant `lod_scale` and `grass_lod` for `LARP_DYN_LOD`
 +/// without raising `small_cull_threshold`, so tables, chairs, and indoor
 +/// furniture props NEVER get culled when dynamic LOD trims distant detail.
@@ -60,14 +109,14 @@ index ad4deec..b22fcc3 100644
  /// Scales un-overridden draw-distance fields (`lod_scale`, `grass_lod`,
  /// and inverse `small_cull_threshold` for `< 1.0`) from their captured base `o.title`,
  /// or restores `o.title` when `scale` is `None`.
-@@ -1003,10 +1030,133 @@ pub unsafe fn updating(manager: usize) {
+@@ -1142,10 +1169,133 @@ pub unsafe fn updating(manager: usize) {
  /// # Safety
  /// `manager` must be the title's settings manager, at the entry of its
  /// update's condition.
 +/// Dynamic object detail distance (`LARP_DYN_LOD=low,high,min,max`, e.g.
-+/// `18,23,0.50,0.85`), ported from AURA (`nogueiraaaabb/aura` v1.0.3):
-+/// tracks median frame time over a 2 s window and gently lowers draw scale
-+/// (never below `FLOOR = 0.50` so characters never fall to Playmobil LOD)
++/// `18,23,0.55,0.90`), ported from AURA (`nogueiraaaabb/aura` v1.0.3):
++/// tracks median frame time over a 2 s window and gently lowers distant LOD
++/// (never below `FLOOR = 0.50` and never raising `small_cull_threshold`)
 +/// when real FPS dips below `low`, raising it back toward `max` above `high`.
 +mod dyn_lod {
 +    use std::sync::{Mutex, OnceLock};
@@ -109,7 +158,7 @@ index ad4deec..b22fcc3 100644
 +                    max: max.max(FLOOR).min(1.5),
 +                },
 +                _ => {
-+                    tracing::warn!(value = %text, "LARP_DYN_LOD: expected low,high,min,max (e.g. 18,23,0.50,0.85); off");
++                    tracing::warn!(value = %text, "LARP_DYN_LOD: expected low,high,min,max (e.g. 18,23,0.55,0.90); off");
 +                    return None;
 +                }
 +            };
@@ -195,7 +244,7 @@ index ad4deec..b22fcc3 100644
          return;
      }
      #[cfg(feature = "diagnostics")]
-@@ -1066,6 +1216,14 @@ pub unsafe fn asking(manager: usize) {
+@@ -1212,6 +1362,14 @@ pub unsafe fn asking(manager: usize) {
          let scale = draw_scale_value(&s.opts);
          // SAFETY: our copy, BLOCK_SIZE bytes.
          unsafe { apply_draw_scale(block, &s.opts, scale) };

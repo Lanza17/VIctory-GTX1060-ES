@@ -1,0 +1,261 @@
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index d714d9d8..632a3399 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -3271,17 +3271,19 @@ impl State {
+     /// to buffers (asked only while a batch is open).
+     fn corner_close_if_stores(&mut self) {
+         if self.corner.is_some()
+-            && crate::pipeline::host_pipeline(self.pipeline as This).is_none_or(|p| {
+-                p.stages.iter().any(|stage| {
+-                    let t = stage.translated();
+-                    t.stores || t.stores_by_address
+-                })
+-            })
++            && crate::pipeline::host_pipeline(self.pipeline as This).is_none_or(Self::corner_stores)
+         {
+             self.corner = None;
+         }
+     }
+
++    fn corner_stores(p: &HostPipeline) -> bool {
++        p.stages.iter().any(|stage| {
++            let t = stage.translated();
++            t.stores || t.stores_by_address
++        })
++    }
++
+     /// Where the draw record of the mesh record at `offset` of the host
+     /// copy `args`, drawn as `vertices` vertices a group, is once converted
+     /// (`crate::meshemu::Batch`): the buffer, the offset, and whether the
+@@ -3296,11 +3298,8 @@ impl State {
+     ) -> Option<(ID3D12Resource, u64, bool)> {
+         // Another host list (a part after a cut, or this one after its
+         // reset): the batch's table and places are the other one's.
+-        const CORNER_USE: usize = usize::MAX - 0x79;
+-        if list.first_use(CORNER_USE) {
+-            self.corner = None;
+-        }
+         if let Some(b) = &mut self.corner
++            && b.list_id == list.id()
+             && let Some(at) = b.place(args.id(), offset, vertices)
+         {
+             return Some((b.scratch.clone(), at, false));
+@@ -8633,10 +8632,8 @@ impl State {
+         }
+         let offset = args.offset(arguments);
+         // What may write arguments ends the open batch of corner records.
+-        if kind == DISPATCH {
++        if kind == DISPATCH || (self.corner.is_some() && Self::corner_stores(p)) {
+             self.corner = None;
+-        } else {
+-            self.corner_close_if_stores();
+         }
+         // A mesh record whose pipeline the mesh shader patch draws as corners
+         // (`crate::meshemu`): converted on the card with the others of its
+@@ -8646,11 +8643,11 @@ impl State {
+         if kind == MESH && max == 1 && count.is_none() {
+             let vertices = crate::meshemu::corner(&p.pso);
+             if vertices != 0
+-                && let Some(draw) = host_signature_cloned(DRAW, crate::meshemu::SLOT)
++                && let Some(draw) = corner_signature()
+             {
+                 args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
+                 if let Some((scratch, at, _opened)) = self.corner_place(list, &args, offset, vertices) {
+-                    if !self.prepare_for(list, false, true) {
++                    if !self.prepare_with(list, p, false) {
+                         why("prepare failed");
+                         return false;
+                     }
+@@ -8658,7 +8655,7 @@ impl State {
+                     list.note_program(|| self.program_text("indirect corner"));
+                     // SAFETY: an open list with everything set; the scratch
+                     // buffer is the list's, the signature cached.
+-                    unsafe { list.list.ExecuteIndirect(&draw, 1, &scratch, at, None, 0) };
++                    unsafe { list.list.ExecuteIndirect(draw, 1, &scratch, at, None, 0) };
+                     crate::meshemu::DRAWN.fetch_add(1, Ordering::Relaxed);
+                     inc_drawn();
+                     return true;
+@@ -9006,6 +9003,18 @@ fn has_host_signature(kind: u32, stride: u32) -> bool {
+     true
+ }
+
++/// The corner pass always produces DRAW records with the same stride.
++/// Keep one success for the same device lifetime as MADE. Failed creation
++/// is retried on the next request, just as for variable signatures.
++fn corner_signature() -> Option<&'static ID3D12CommandSignature> {
++    static SIG: std::sync::OnceLock<ID3D12CommandSignature> = std::sync::OnceLock::new();
++    if let Some(draw) = SIG.get() {
++        return Some(draw);
++    }
++    let made = host_signature_made(0, crate::meshemu::SLOT)?;
++    Some(SIG.get_or_init(|| made))
++}
++
+ /// Returns a cloned host command signature for `(kind, stride)` from the
+ /// thread-local cache (creating once under the global lock on first sight).
+ fn host_signature_cloned(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
+diff --git a/crates/larp-gpu/src/meshemu.rs b/crates/larp-gpu/src/meshemu.rs
+index 7036db98..1fcceaf4 100644
+--- a/crates/larp-gpu/src/meshemu.rs
++++ b/crates/larp-gpu/src/meshemu.rs
+@@ -155,7 +155,7 @@ StructuredBuffer<uint> src0 : register(t0);
+ StructuredBuffer<uint> src1 : register(t1);
+ StructuredBuffer<uint> src2 : register(t2);
+ StructuredBuffer<uint> src3 : register(t3);
+-StructuredBuffer<uint> jobs : register(t4);
++StructuredBuffer<uint4> jobs : register(t4);
+ RWStructuredBuffer<uint> dst : register(u0);
+ uint load(uint source, uint at) {
+     if (source == 0) return src0[at];
+@@ -165,15 +165,15 @@ uint load(uint source, uint at) {
+ }
+ [numthreads(64, 1, 1)]
+ void main(uint3 id : SV_DispatchThreadID) {
+-    uint count = jobs[0];
++    uint count = jobs[0].x;
+     if (id.x >= count) {
+         return;
+     }
+-    uint at = 4u + id.x * 4u;
+-    uint source = jobs[at];
+-    uint word = jobs[at + 1u];
+-    uint place = jobs[at + 2u];
+-    uint vertices = jobs[at + 3u];
++    uint4 job = jobs[1u + id.x];
++    uint source = job.x;
++    uint word = job.y;
++    uint place = job.z;
++    uint vertices = job.w;
+     uint x = load(source, word);
+     uint y = load(source, word + 1u);
+     uint z = load(source, word + 2u);
+@@ -277,6 +277,8 @@ fn recent(first: &std::sync::Arc<crate::shadow::Shadow>) -> Vec<(u64, ID3D12Reso
+ /// the table, its threads past the count do nothing), and where the
+ /// converted records are.
+ pub(crate) struct Batch {
++    /// HostList assigns a new identity on every reset. Scratch is valid only there.
++    pub(crate) list_id: u64,
+     /// The table (CPU address, [`TABLE`] bytes, alive until the list's
+     /// reset).
+     table: usize,
+@@ -285,8 +287,37 @@ pub(crate) struct Batch {
+     base: u64,
+     /// The host copies the pass reads, by number (0: none).
+     sources: [u64; SOURCES],
+-    /// The jobs so far: (source, word, vertices).
+-    known: Vec<(u32, u32, u32)>,
++    known: Jobs,
++}
++
++struct Jobs {
++    keys: Vec<(u32, u32, u32)>,
++    // Upper bound on every word seen for each of the four input buffers.
++    high: [u32; SOURCES],
++}
++
++impl Jobs {
++    fn new() -> Self {
++        Self { keys: Vec::with_capacity(32), high: [0; SOURCES] }
++    }
++
++    /// Sequential records skip scanning all previous jobs. Repeated and
++    /// out-of-order records still compare the full key, even at capacity.
++    #[inline]
++    fn slot(&mut self, source: u32, word: u32, vertices: u32) -> Option<(usize, bool)> {
++        let high = &mut self.high[source as usize];
++        let key = (source, word, vertices);
++        if word <= *high && let Some(i) = self.keys.iter().position(|k| *k == key) {
++            return Some((i, false));
++        }
++        let i = self.keys.len();
++        if i == JOBS as usize {
++            return None;
++        }
++        self.keys.push(key);
++        *high = (*high).max(word);
++        Some((i, true))
++    }
+ }
+
+ // SAFETY: the table is the list's own upload memory; D3D12 objects are
+@@ -349,7 +380,7 @@ impl Batch {
+                 "corner draws: indirect mesh records converted on the card, one wait a pass"
+             );
+         }
+-        Some(Batch { table: jobs as usize, scratch, base, sources: ids, known: Vec::with_capacity(32) })
++        Some(Batch { list_id: list.id(), table: jobs as usize, scratch, base, sources: ids, known: Jobs::new() })
+     }
+
+     /// Where, in [`Batch::scratch`], the draw record of the mesh record at
+@@ -361,17 +392,12 @@ impl Batch {
+         let source = self.sources.iter().position(|&s| s == id)? as u32;
+         let word = u32::try_from(offset / 4).ok().filter(|_| offset.is_multiple_of(4))?;
+         word.checked_add(3)?;
+-        let key = (source, word, vertices);
+-        let place = |i: usize| self.base + i as u64 * u64::from(SLOT);
+-        if let Some(i) = self.known.iter().position(|k| *k == key) {
+-            return Some(place(i));
++        let (i, fresh) = self.known.slot(source, word, vertices)?;
++        let place = self.base + i as u64 * u64::from(SLOT);
++        if !fresh {
++            return Some(place);
+         }
+-        let i = self.known.len();
+-        if i == JOBS as usize {
+-            return None;
+-        }
+-        let out_word = u32::try_from(i as u64 * u64::from(SLOT) / 4).ok()?;
+-        self.known.push(key);
++        let out_word = i as u32 * (SLOT / 4);
+         let table = self.table as *mut u32;
+         // SAFETY: inside the table: fewer than [`JOBS`] jobs before it
+         // ([`Batch::open`]).
+@@ -383,13 +409,45 @@ impl Batch {
+             to.add(3).write_volatile(vertices);
+             table.write_volatile(i as u32 + 1);
+         }
+-        Some(place(i))
++        Some(place)
+     }
+ }
+
+ #[cfg(test)]
+ mod tests {
+-    use super::{JOBS, PASCAL_HANGS, SLOT, TABLE};
++    use super::{JOBS, Jobs, PASCAL_HANGS, SLOT, TABLE};
++
++    #[test]
++    fn jobs_match_linear_lookup_including_when_full() {
++        let mut jobs = Jobs::new();
++        let mut linear = Vec::new();
++        for i in 0..1024u32 {
++            let key = ((i / 2) % 4, (i * 13) % 172, if i % 7 == 0 { 96 } else { 64 });
++            let expected = if let Some(old) = linear.iter().position(|k| *k == key) {
++                Some((old, false))
++            } else if linear.len() == JOBS as usize {
++                None
++            } else {
++                linear.push(key);
++                Some((linear.len() - 1, true))
++            };
++            assert_eq!(jobs.slot(key.0, key.1, key.2), expected);
++        }
++        assert_eq!(jobs.keys.len(), JOBS as usize);
++        assert_eq!(jobs.slot(0, u32::MAX - 3, 32), None);
++        assert_eq!(jobs.slot(0, 0, 96), Some((0, false)));
++    }
++
++    #[test]
++    fn increasing_words_skip_no_reused_job() {
++        let mut jobs = Jobs::new();
++        for i in 0..JOBS {
++            assert_eq!(jobs.slot(0, i * 3, 96), Some((i as usize, true)));
++        }
++        for i in (0..JOBS).rev() {
++            assert_eq!(jobs.slot(0, i * 3, 96), Some((i as usize, false)));
++        }
++    }
+
+     #[test]
+     fn the_hangs_are_shader_hashes() {

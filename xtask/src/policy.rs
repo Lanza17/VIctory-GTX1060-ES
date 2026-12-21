@@ -28,12 +28,6 @@ const ALLOWED_NAMES: &[&str] = &[
     "LICENSE-APACHE",
 ];
 
-/// Paths explicitly exempted, with a reason. Keep this empty if at all possible.
-const EXCEPTIONS: &[(&str, &str)] = &[(
-    "crates/victory-formats/src/bcpack-tables.bin",
-    "the BCPack format's constant tables: nothing decodes without them and they cannot be derived (owner's decision, 2026-11-23; docs/asset-policy.md)",
-)];
-
 /// Signatures of formats that must never be committed.
 const FORBIDDEN_MAGIC: &[(&[u8], &str)] = &[
     (b"MZ", "PE executable"),
@@ -53,9 +47,6 @@ pub fn run(root: &Path, staged: bool) -> Result<()> {
     let files = list_files(root, staged)?;
     let mut violations = Vec::new();
     for path in &files {
-        if EXCEPTIONS.iter().any(|(p, _)| p == path) {
-            continue;
-        }
         let content = if staged {
             let out = Command::new("git")
                 .args(["show", &format!(":{path}")])
@@ -148,7 +139,13 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
     let mut problems = Vec::new();
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase());
-    let allowed = ALLOWED_NAMES.contains(&name)
+    let source_patch =
+        path.starts_with("pascalvodka-aura/patches/") && ext.as_deref() == Some("patch");
+    let measurement = path.starts_with("pascalvodka-aura/bench/") && ext.as_deref() == Some("py");
+    let allowed = source_patch
+        || measurement
+        || path == "pascalvodka-aura/ultrawide/uw-options.ini"
+        || ALLOWED_NAMES.contains(&name)
         || ext
             .as_deref()
             .is_some_and(|e| ALLOWED_EXTENSIONS.contains(&e));
@@ -236,6 +233,15 @@ mod tests {
         assert!(check("crates/x/src/lib.rs", b"fn main() {}\n").is_empty());
         assert!(check(".gitignore", b"/target/\n").is_empty());
         assert!(check(".githooks/pre-commit", b"#!/bin/sh\n").is_empty());
+    }
+
+    #[test]
+    fn only_text_tools_and_patches_under_their_own_paths() {
+        assert!(check("pascalvodka-aura/patches/07.patch", b"diff --git a/a b/a").is_empty());
+        assert!(check("pascalvodka-aura/bench/ab.py", b"import sys").is_empty());
+        assert!(!check("pascalvodka-aura/bench/test.py", b"MZ\x00").is_empty());
+        assert!(!check("assets/example.patch", b"data").is_empty());
+        assert!(!check("crates/victory-formats/src/bcpack-tables.bin", b"data").is_empty());
     }
 
     #[test]
