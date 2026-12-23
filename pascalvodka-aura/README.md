@@ -2,6 +2,22 @@
 
 [**Vanguard 3.1 (activo)**](VANGUARD-3.md) integra la serie completa de **10 parches** (`01`..`06`, `experimentales/07`..`09` y **`10-vanguard-v31-rdna-emissive.patch`**): pool sharded FIFO de texturas (`LARP_TEXEVENT_THREADS=2`), retención de arenas upload de 60 s (`LARP_STAGING_IDLE_MS=60000`), `LARP_WAIT_SPIN_US` opt-in, pantalla de teléfono legible de día (`by_hash/code.rs`), fix de humo/partículas en interiores (`aura fc74200`), anti-freeze `larp #6659` (`yield_now`), agua volumétrica `+30.5%` y el perfil GPU de 20 claves para pantano y ciudad ([`settings-pantano-ciudad-gtx1060.ini.txt`](settings-pantano-ciudad-gtx1060.ini.txt)). Verificado en vivo en GTX 1060 6 GB (`27.5–28.2 FPS` base / `~56 FPS` MVFG 2x en interior, `20.5 FPS` base @ `3,600 draws`, `4,848 / 5,050 MB` VRAM, `0` crashes, `0` TDRs).
 
+## Arquitectura Dual-Silicon (Pascal 6 GB vs Turing 4 GB)
+
+La serie Vanguard v3.5 soporta de forma explícita dos arquitecturas NVIDIA con restricciones opuestas — **Pascal 6 GB** (sin Mesh Shaders por hardware, más VRAM) y **Turing 4 GB** (Mesh Shaders y FP16 2× por hardware, presupuesto estricto de `4,096 MiB` GDDR6). El silicio TU116 tiene VRS Tier 2; el host PascalVODKA 0.8.1 no emite `RSSetShadingRate` (`list.rs`, slot de shading rate en `ignored_state`).
+
+| Parámetro / Capacidad | Pascal 6 GB (`GTX 1060`, GP106) | Turing 4 GB (`GTX 1650 SUPER`, TU116) |
+| :--- | :--- | :--- |
+| **Mesh Shaders DX12** | Emulados vía proxy `d3d12.dll` (`meshemu`) | **Nativos por hardware** (**NO** usar `meshemu` `d3d12.dll`) |
+| **Capacidades Hardware** | FP16 1/64× · sin VRS · sin RT | **FP16 2× · `SV_Barycentrics` · VRS Tier 2 en silicio, no emitido por el host 0.8.1** · sin RT |
+| **VRAM y Presupuesto** | `6,144 MiB` · `--card-budget 5050` · `KEPT_MIPS_MB=96` | `4,096 MiB` · **`--card-budget 3350` en el .cmd flat** · el VR del portable hoy no pasa budget · **`KEPT_MIPS_MB=64`** · `LARP_KEEP_SRV_LAYOUT` default off |
+| **Escalado y FG** | `FSR 0.48` + `MVFG 2x` (o `TAAU 0.50` nativo) | **`FSR 0.58` + `RCAS 0.28` + `MVFG 2x`** (`TURN_RESET=3`) en el .cmd flat |
+| **Sombras y Beautification** | `SKIP_SHADOW_MESH=all` + ambient limpio (`aura fc74200`) | **Sombras solares preservadas (`medium`)** + ambient temporal limpio (`vrs_enabled=on` en `settings.ini` sin ahorro medido en host 0.8.1) |
+| **Guard VRAM Pre-Flight** | Opcional (`~1 GB` margen) | **No destructivo**: alerta automática si Ollama u otro proceso retiene VRAM antes de lanzar |
+| **Launcher Flat** | [`Jugar-PascalVODKA-2560x1080-Ultrawide.cmd`](Jugar-PascalVODKA-2560x1080-Ultrawide.cmd) | [`Jugar-GTX1650S-4GB-Turing.cmd`](Jugar-GTX1650S-4GB-Turing.cmd) |
+| **Perfil `settings.ini`** | [`settings-pantano-ciudad-gtx1060.ini.txt`](settings-pantano-ciudad-gtx1060.ini.txt) | [`settings-turing-4gb.ini.txt`](settings-turing-4gb.ini.txt) |
+| **Guía VR / Portable** | Motor `pascal` (`larp-vr-pascal.exe`) | [`docs/TURING-4GB-VR-FIXES.md`](../docs/TURING-4GB-VR-FIXES.md) (VR hoy sin `--card-budget`; no editar el portable sin reindexar SHA-256) |
+
 ## Vanguard Pascal 2.9 y versiones anteriores
 
 Integración optimizada para **NVIDIA GeForce GTX 1060 6 GB** (arquitectura Pascal, sin Mesh Shaders ni Ray Tracing por hardware) que combina:
@@ -82,7 +98,8 @@ Integración optimizada para **NVIDIA GeForce GTX 1060 6 GB** (arquitectura Pasc
 6. Ejecutá **una vez** `Fix-NVIDIA-ShaderHeap-ADMIN.cmd` como Administrador.
 7. *(Recomendado para menos pop-in y sin ruido blanco en rutas)*: instalá el juego en un **SSD NVMe** (o si queda en HDD, descomentá `LARP_DSTORAGE_CACHE_ALL=1` en el `.cmd`) y en `data\7952987A\storage\settings\settings.xml` ajustá `anisotropicFiltering=8`, `maxTexUpgradesPerFrame=12` y `vSync=0`.
 8. Elegí tu perfil:
-   - **`Jugar-PascalVODKA-2560x1080-Ultrawide.cmd`** *(Principal recomendado 21:9)*: `FSR 0.48` + **`MVFG 2x`** (`TURN_RESET=3°`), carga ultra-rápida `v2.7` (`1m 14s` en NVMe), noche clara, colores naturales, anti-pop-in.
+   - **`Jugar-GTX1650S-4GB-Turing.cmd`** *(Dedicado Turing 4 GB — GTX 1650 SUPER TU116)*: **HW Mesh Shaders nativo (sin `meshemu` `d3d12.dll`)**, `--card-budget 3350`, `KEPT_MIPS_MB=64`, `FSR 0.58` (`RCAS 0.28`) + `MVFG 2x`, sombras preservadas, ambient temporal limpio, `Reflex Boost` y verificación automática de VRAM (Ollama). Complementar con [`settings-turing-4gb.ini.txt`](settings-turing-4gb.ini.txt) y, para modo VR portable, ver [`../docs/TURING-4GB-VR-FIXES.md`](../docs/TURING-4GB-VR-FIXES.md).
+   - **`Jugar-PascalVODKA-2560x1080-Ultrawide.cmd`** *(Principal recomendado 21:9 — GTX 1060 6 GB)*: `FSR 0.48` + **`MVFG 2x`** (`TURN_RESET=3°`), carga ultra-rápida `v2.7` (`1m 14s` en NVMe), noche clara, colores naturales, anti-pop-in.
    - **`Jugar-PascalVODKA-2560x1080-CeroGhosting-Nativo.cmd`** *(0% Ghosting 21:9)*: **TAAU nativo de Rockstar `0.50`** (`v0.8.1`), sin Frame Generation, imagen ultra limpia.
    - **`Jugar-PascalVODKA-2560x1080-MaxFPS.cmd`**: `FSR 0.42` + `MVFG 3x` (`TURN_RESET=4°`), máximos FPS.
    - **`Jugar-PascalVODKA-GTX1060-1Clic.cmd`** (`1920×1080` `MVFG 2x`), **`Paced60.cmd`** (`1600×900` `MVFG 2x`), **`MaxFPS.cmd`** (`1280×720` `MVFG 3x`).

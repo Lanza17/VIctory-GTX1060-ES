@@ -1,0 +1,1279 @@
+diff --git a/crates/larp-gpu/src/barriers.rs b/crates/larp-gpu/src/barriers.rs
+index 58229713..6a81ece0 100644
+--- a/crates/larp-gpu/src/barriers.rs
++++ b/crates/larp-gpu/src/barriers.rs
+@@ -208,13 +208,67 @@ const _: () = assert!(size_of::<Texture>() == size_of::<TextureRecord>());
+ /// the barrier holds it), offset 0, and size `u64::MAX` (whole resource, as
+ /// D3D12 Enhanced Barriers requires for buffer barriers).
+ #[repr(C)]
+-#[derive(Clone, Copy)]
+-struct Buffer {
+-    sync: [u32; 2],
+-    access: [u32; 2],
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++pub(crate) struct Buffer {
++    pub(crate) sync: [u32; 2],
++    pub(crate) access: [u32; 2],
+     resource: *mut core::ffi::c_void,
+-    offset: u64,
+-    size: u64,
++    pub(crate) offset: u64,
++    pub(crate) size: u64,
++}
++
++impl Buffer {
++    /// Whole-buffer enhanced barrier on a raw resource pointer.
++    #[cfg(test)]
++    pub(crate) fn whole_raw(resource: *mut core::ffi::c_void, sync: [u32; 2], access: [u32; 2]) -> Self {
++        Self { sync, access, resource, offset: 0, size: u64::MAX }
++    }
++
++    /// Whole-buffer enhanced barrier on `resource`.
++    pub(crate) fn whole(resource: &ID3D12Resource, sync: [u32; 2], access: [u32; 2]) -> Self {
++        Self { sync, access, resource: resource.as_raw(), offset: 0, size: u64::MAX }
++    }
++
++    const fn clamp_after_scopes() -> ([u32; 2], [u32; 2]) {
++        ([SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT], [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT])
++    }
++
++    pub(crate) fn clamp_after(dst: &ID3D12Resource) -> Self {
++        let (sync, access) = Self::clamp_after_scopes();
++        Self::whole(dst, sync, access)
++    }
++
++    const fn copy_before_scopes(access_after: u32) -> ([u32; 2], [u32; 2]) {
++        ([SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, access_after])
++    }
++
++    pub(crate) fn copy_before(resource: &ID3D12Resource, access_after: u32) -> Self {
++        let (sync, access) = Self::copy_before_scopes(access_after);
++        Self::whole(resource, sync, access)
++    }
++
++    const fn copy_between_scopes(access_before: u32, access_after: u32) -> ([u32; 2], [u32; 2]) {
++        ([SYNC_COPY, SYNC_COPY], [access_before, access_after])
++    }
++
++    pub(crate) fn copy_between(resource: &ID3D12Resource, access_before: u32, access_after: u32) -> Self {
++        let (sync, access) = Self::copy_between_scopes(access_before, access_after);
++        Self::whole(resource, sync, access)
++    }
++
++    const fn copy_after_scopes(access_before: u32) -> ([u32; 2], [u32; 2]) {
++        ([SYNC_COPY, SYNC_ALL], [access_before, ACCESS_COMMON])
++    }
++
++    pub(crate) fn copy_after(resource: &ID3D12Resource, access_before: u32) -> Self {
++        let (sync, access) = Self::copy_after_scopes(access_before);
++        Self::whole(resource, sync, access)
++    }
++
++    #[cfg(test)]
++    pub(crate) fn raw_resource(self) -> *mut core::ffi::c_void {
++        self.resource
++    }
+ }
+ 
+ /// A texture barrier on a host texture (`D3D12_TEXTURE_BARRIER`'s layout):
+@@ -1377,9 +1431,10 @@ impl Wait {
+     }
+ }
+ 
+-/// Records the wait after an indirect-argument clamp on `list`'s scratch
+-/// buffer `dst`, scoped strictly to `dst` instead of a global pipeline barrier
+-/// so unrelated GPU work is not stalled. Leaves the indirect epoch untouched.
++/// Records the wait after an indirect-argument clamp or corner conversion on
++/// `list`'s scratch buffer `dst`, scoped strictly to `dst` instead of a global
++/// pipeline barrier so unrelated GPU work and GP106's 1.5 MB L2 are not stalled
++/// or flushed. Leaves the indirect epoch untouched.
+ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
+     #[cfg(feature = "diagnostics")]
+     {
+@@ -1392,21 +1447,38 @@ pub(crate) fn clamp_after(list: &HostList, dst: &ID3D12Resource) {
+         crate::passes::by(stats::SITE_CLAMP_AFTER);
+     }
+     list.note_gpu_barrier_work();
+-    let barrier = Buffer {
+-        sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
+-        access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
+-        resource: dst.as_raw(),
+-        offset: 0,
+-        size: u64::MAX,
+-    };
+-    let group = D3D12_BARRIER_GROUP {
+-        Type: D3D12_BARRIER_TYPE_BUFFER,
+-        NumBarriers: 1,
+-        Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: (&barrier as *const Buffer).cast() },
+-    };
+-    // SAFETY: an open list; `Buffer` has `D3D12_BUFFER_BARRIER`'s layout,
+-    // `barrier` outlives the call, and `dst` is borrowed from the caller.
+-    unsafe { list.list7.Barrier(&[group]) };
++    record_buffers(&list.list7, &[Buffer::clamp_after(dst)]);
++}
++
++/// Records the wait `wait` of the layer's own into `list` using targeted
++/// buffer barriers on `buffers` (`D3D12_BARRIER_TYPE_BUFFER`).
++pub(crate) fn wait_buffers(
++    list: &HostList,
++    wait: Wait,
++    buffers: &[Buffer],
++) {
++    if buffers.is_empty() {
++        return;
++    }
++    #[cfg(feature = "diagnostics")]
++    {
++        list.note_op(|| format!("wait (ours, {}): {} buffer barriers", wait.name(), buffers.len()));
++        recorded(list, wait.site());
++        crate::passes::by(wait.site());
++    }
++    list.note_gpu_barrier_work();
++    if wait != Wait::ClampAfter {
++        list.bump_indirect_epoch();
++    }
++    record_buffers(&list.list7, buffers);
++}
++
++/// One `Barrier` call of the buffer barriers `buffers` into `list7`.
++pub(crate) fn record_buffers(list7: &ID3D12GraphicsCommandList7, buffers: &[Buffer]) {
++    if buffers.is_empty() {
++        return;
++    }
++    record_groups(list7, &[], buffers, &[]);
+ }
+ 
+ /// Records the wait `wait` of the layer's own into `list`: its global
+@@ -1540,6 +1612,12 @@ fn sanitize_compute_global(b: &Global) -> Global {
+     Global { sync: [sb, sa], access: [ab, aa] }
+ }
+ 
++fn sanitize_compute_buffer(b: &Buffer) -> Buffer {
++    let (sb, ab) = compute_global_side(b.sync[0], b.access[0]);
++    let (sa, aa) = compute_global_side(b.sync[1], b.access[1]);
++    Buffer { sync: [sb, sa], access: [ab, aa], ..*b }
++}
++
+ fn sanitize_compute_texture(b: &Texture) -> Texture {
+     let (sb, ab, lb) = compute_texture_side(b.sync[0], b.access[0], b.layout[0]);
+     let (sa, aa, la) = compute_texture_side(b.sync[1], b.access[1], b.layout[1]);
+@@ -1549,13 +1627,24 @@ fn sanitize_compute_texture(b: &Texture) -> Texture {
+ /// One `Barrier` call of the global barriers `globals` and the texture
+ /// barriers `textures` (not both empty), a group of each kind there is.
+ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
++    record_groups(list7, globals, &[], textures);
++}
++
++/// One `Barrier` call of `globals`, `buffers`, and `textures`.
++fn record_groups(
++    list7: &ID3D12GraphicsCommandList7,
++    globals: &[Global],
++    buffers: &[Buffer],
++    textures: &[Texture],
++) {
+     let on_compute = crate::queues::async_compute()
+         && unsafe { list7.GetType() }
+             == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE;
+     if on_compute {
+         let g: Vec<Global> = globals.iter().map(sanitize_compute_global).collect();
++        let b: Vec<Buffer> = buffers.iter().map(sanitize_compute_buffer).collect();
+         let t: Vec<Texture> = textures.iter().map(sanitize_compute_texture).collect();
+-        let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
++        let mut groups = [D3D12_BARRIER_GROUP::default(); 3];
+         let mut count = 0;
+         if !g.is_empty() {
+             groups[count] = D3D12_BARRIER_GROUP {
+@@ -1565,6 +1654,14 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
+             };
+             count += 1;
+         }
++        if !b.is_empty() {
++            groups[count] = D3D12_BARRIER_GROUP {
++                Type: D3D12_BARRIER_TYPE_BUFFER,
++                NumBarriers: b.len() as u32,
++                Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: b.as_ptr().cast() },
++            };
++            count += 1;
++        }
+         if !t.is_empty() {
+             groups[count] = D3D12_BARRIER_GROUP {
+                 Type: D3D12_BARRIER_TYPE_TEXTURE,
+@@ -1573,11 +1670,14 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
+             };
+             count += 1;
+         }
+-        // SAFETY: an open compute list; `g` and `t` outlive the call.
++        if count == 0 {
++            return;
++        }
++        // SAFETY: an open compute list; `g`, `b`, and `t` outlive the call.
+         unsafe { list7.Barrier(&groups[..count]) };
+         return;
+     }
+-    let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
++    let mut groups = [D3D12_BARRIER_GROUP::default(); 3];
+     let mut count = 0;
+     if !globals.is_empty() {
+         groups[count] = D3D12_BARRIER_GROUP {
+@@ -1587,6 +1687,14 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
+         };
+         count += 1;
+     }
++    if !buffers.is_empty() {
++        groups[count] = D3D12_BARRIER_GROUP {
++            Type: D3D12_BARRIER_TYPE_BUFFER,
++            NumBarriers: buffers.len() as u32,
++            Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: buffers.as_ptr().cast() },
++        };
++        count += 1;
++    }
+     if !textures.is_empty() {
+         groups[count] = D3D12_BARRIER_GROUP {
+             Type: D3D12_BARRIER_TYPE_TEXTURE,
+@@ -1595,9 +1703,13 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
+         };
+         count += 1;
+     }
+-    // SAFETY: an open list; `Global` has `D3D12_GLOBAL_BARRIER`'s layout
+-    // and `Texture` `D3D12_TEXTURE_BARRIER`'s, the barriers outlive the
+-    // call, and the textures they borrow are held by the caller.
++    if count == 0 {
++        return;
++    }
++    // SAFETY: an open list; `Global` has `D3D12_GLOBAL_BARRIER`'s layout,
++    // `Buffer` `D3D12_BUFFER_BARRIER`'s, and `Texture` `D3D12_TEXTURE_BARRIER`'s,
++    // the barriers outlive the call, and the resources they borrow are held
++    // by the caller.
+     unsafe { list7.Barrier(&groups[..count]) };
+ }
+ 
+@@ -2558,6 +2670,138 @@ mod tests {
+         let (_, _, sync) = side(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_ALL | SYNC_COPY, false);
+         assert_eq!(sync, SYNC_ALL);
+     }
++
++    #[test]
++    fn buffer_barriers_encode_expected_layout_and_scopes() {
++        assert_eq!(size_of::<Buffer>(), size_of::<D3D12_BUFFER_BARRIER>());
++        assert_eq!(align_of::<Buffer>(), align_of::<D3D12_BUFFER_BARRIER>());
++
++        let fake: *mut core::ffi::c_void = std::ptr::dangling_mut::<u8>().cast();
++        let (clamp_sync, clamp_access) = Buffer::clamp_after_scopes();
++        let clamp = Buffer::whole_raw(fake, clamp_sync, clamp_access);
++        assert_eq!(clamp.sync, [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT]);
++        assert_eq!(clamp.access, [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT]);
++        assert_eq!(clamp.offset, 0);
++        assert_eq!(clamp.size, u64::MAX);
++        assert_eq!(clamp.raw_resource(), fake);
++
++        assert_eq!(
++            Buffer::copy_before_scopes(ACCESS_COPY_DEST),
++            ([SYNC_ALL, SYNC_COPY], [ACCESS_COMMON, ACCESS_COPY_DEST])
++        );
++        assert_eq!(
++            Buffer::copy_between_scopes(ACCESS_COPY_DEST, ACCESS_COPY_SOURCE),
++            ([SYNC_COPY, SYNC_COPY], [ACCESS_COPY_DEST, ACCESS_COPY_SOURCE])
++        );
++        assert_eq!(
++            Buffer::copy_after_scopes(ACCESS_COPY_SOURCE),
++            ([SYNC_COPY, SYNC_ALL], [ACCESS_COPY_SOURCE, ACCESS_COMMON])
++        );
++
++        let sanitized = sanitize_compute_buffer(&Buffer::whole_raw(
++            fake,
++            [SYNC_RENDER_TARGET, SYNC_COPY],
++            [0x8, ACCESS_COPY_DEST],
++        ));
++        assert_eq!(sanitized.sync, [SYNC_NONE, SYNC_COPY]);
++        assert_eq!(sanitized.access, [ACCESS_NO_ACCESS, ACCESS_COPY_DEST]);
++        assert_eq!(sanitized.raw_resource(), fake);
++    }
++
++    #[test]
++    #[ignore = "requires a D3D12 device with enhanced barriers and debug layer"]
++    fn targeted_buffer_barriers_pass_debug_layer() {
++        use windows::Win32::Graphics::Direct3D12::{
++            D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC,
++            D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON,
++            D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12InfoQueue, ID3D12Resource,
++        };
++        use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
++        use windows::core::Interface;
++
++        const CHILD: &str = "TEST_BUFFER_BARRIERS_DEBUG_CHILD";
++        if std::env::var_os(CHILD).is_none() {
++            let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
++                .args([
++                    "--exact",
++                    "barriers::tests::targeted_buffer_barriers_pass_debug_layer",
++                    "--ignored",
++                    "--test-threads=1",
++                ])
++                .env(CHILD, "1")
++                .env("LARP_D3D12_DEBUG", "1")
++                .output()
++                .expect("child process started");
++            let said = format!(
++                "{}{}",
++                String::from_utf8_lossy(&out.stdout),
++                String::from_utf8_lossy(&out.stderr)
++            );
++            assert!(out.status.success() && said.contains("1 passed;"), "{said}");
++            return;
++        }
++
++        let host = crate::host::host().expect("D3D12 host with enhanced barriers");
++        let queue: ID3D12InfoQueue = host.device.cast().expect("the debug layer's info queue");
++        // SAFETY: self-contained D3D12 debug-layer validation on a fresh host list.
++        unsafe {
++            queue.ClearStoredMessages();
++            let make_buf = || -> ID3D12Resource {
++                let mut res: Option<ID3D12Resource> = None;
++                host.device
++                    .CreateCommittedResource(
++                        &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
++                        D3D12_HEAP_FLAG_NONE,
++                        &D3D12_RESOURCE_DESC {
++                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
++                            Width: 4096,
++                            Height: 1,
++                            DepthOrArraySize: 1,
++                            MipLevels: 1,
++                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
++                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
++                            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
++                            ..Default::default()
++                        },
++                        D3D12_RESOURCE_STATE_COMMON,
++                        None,
++                        &mut res,
++                    )
++                    .expect("a default buffer");
++                res.expect("a default buffer")
++            };
++            let buf_a = make_buf();
++            let buf_b = make_buf();
++
++            let list = host.new_list().expect("a host list with enhanced barriers");
++            record_buffers(
++                &list.list7,
++                &[Buffer::copy_before(&buf_a, ACCESS_COPY_DEST), Buffer::copy_before(&buf_b, ACCESS_COPY_SOURCE)],
++            );
++            record_buffers(&list.list7, &[Buffer::copy_between(&buf_a, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE)]);
++            record_buffers(
++                &list.list7,
++                &[Buffer::copy_after(&buf_a, ACCESS_COPY_SOURCE), Buffer::copy_after(&buf_b, ACCESS_COPY_SOURCE)],
++            );
++            record_buffers(&list.list7, &[Buffer::clamp_after(&buf_a)]);
++            list.list.Close().expect("list closed cleanly");
++
++            let n = queue.GetNumStoredMessages();
++            let mut texts = Vec::new();
++            for i in 0..n {
++                let mut len = 0usize;
++                let _ = queue.GetMessage(i, None, &mut len);
++                let mut storage = vec![0u8; len];
++                let ptr = storage.as_mut_ptr().cast();
++                if queue.GetMessage(i, Some(ptr), &mut len).is_ok() {
++                    let msg = &*ptr;
++                    let desc = std::slice::from_raw_parts(msg.pDescription, msg.DescriptionByteLength.saturating_sub(1));
++                    texts.push(String::from_utf8_lossy(desc).into_owned());
++                }
++            }
++            assert_eq!(n, 0, "D3D12 debug layer reported messages: {texts:#?}");
++        }
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index 73701705..144202c1 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -1165,6 +1165,25 @@ fn buffer_range(buffer: This, offset: u64, len: u64) -> Option<*mut u8> {
+ /// recording (its first use uploads them; `tex_cmd_copy`'s staging buffer
+ /// is released right after the copy is recorded). False otherwise: the copy
+ /// is done in title memory at submission, as before.
++/// A pooled card-local buffer for temporary GPU-side copies (`through`),
++/// falling back to a committed buffer when larger than a heap piece.
++/// Every byte read from it is written by the caller's copy first.
++fn pooled_copy_buffer(
++    host: &crate::host::Host,
++    size: u64,
++) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
++    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON};
++    crate::heaps::buffer(
++        &host.device,
++        crate::heaps::Kind::Card,
++        crate::hostmem::Pool::Bind,
++        size,
++        D3D12_RESOURCE_STATE_COMMON,
++        D3D12_RESOURCE_FLAG_NONE,
++    )
++    .or_else(|| host.uav_buffer(crate::hostmem::Pool::Bind, size))
++}
++
+ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> bool {
+     let n = len as usize;
+     // A buffer object of the class as the destination leaves it first: the
+@@ -1218,33 +1237,78 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
+     } else {
+         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
+     }
+-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
++    let same = std::sync::Arc::ptr_eq(&from, &to);
++    let through = if same {
++        // One buffer: through a pooled buffer of the list's own.
++        let Some(buf) = pooled_copy_buffer(host, len) else {
++            crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
++            return true;
++        };
++        Some(buf)
++    } else {
++        None
++    };
++    if same {
++        crate::barriers::wait_buffers(
++            list,
++            crate::barriers::Wait::CopyBefore,
++            &[crate::barriers::Buffer::copy_before(&from.buffer, crate::barriers::ACCESS_COPY_SOURCE)],
++        );
++    } else {
++        crate::barriers::wait_buffers(
++            list,
++            crate::barriers::Wait::CopyBefore,
++            &[
++                crate::barriers::Buffer::copy_before(&from.buffer, crate::barriers::ACCESS_COPY_SOURCE),
++                crate::barriers::Buffer::copy_before(&to.buffer, crate::barriers::ACCESS_COPY_DEST),
++            ],
++        );
++    }
+     list.note_gpu_work();
+     list.bump_indirect_epoch();
+     // SAFETY: an open list; the ranges lie in the live buffers (checked
+     // above), which the list keeps.
+     unsafe {
+-        if std::sync::Arc::ptr_eq(&from, &to) {
+-            // One buffer: through one of the list's own.
+-            use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
+-            let Some(through) = host.uav_buffer(crate::hostmem::Pool::Bind, len) else {
+-                crate::regions::refused(crate::regions::Refused::Copy, dst as usize, n);
+-                return true;
+-            };
++        if let Some(through) = through {
+             list.list.CopyBufferRegion(&through, 0, &from.buffer, at, len);
+-            list.list.ResourceBarrier(&[crate::host::transition(
+-                &through,
+-                D3D12_RESOURCE_STATE_COPY_DEST,
+-                D3D12_RESOURCE_STATE_COPY_SOURCE,
+-            )]);
+-            crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
++            crate::barriers::wait_buffers(
++                list,
++                crate::barriers::Wait::CopyBetween,
++                &[
++                    crate::barriers::Buffer::copy_between(
++                        &from.buffer,
++                        crate::barriers::ACCESS_COPY_SOURCE,
++                        crate::barriers::ACCESS_COPY_DEST,
++                    ),
++                    crate::barriers::Buffer::copy_between(
++                        &through,
++                        crate::barriers::ACCESS_COPY_DEST,
++                        crate::barriers::ACCESS_COPY_SOURCE,
++                    ),
++                ],
++            );
+             list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
+             list.keep(&through);
+         } else {
+             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
+         }
+     }
+-    crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
++    if same {
++        crate::barriers::wait_buffers(
++            list,
++            crate::barriers::Wait::CopyAfter,
++            &[crate::barriers::Buffer::copy_after(&to.buffer, crate::barriers::ACCESS_COPY_DEST)],
++        );
++    } else {
++        crate::barriers::wait_buffers(
++            list,
++            crate::barriers::Wait::CopyAfter,
++            &[
++                crate::barriers::Buffer::copy_after(&from.buffer, crate::barriers::ACCESS_COPY_SOURCE),
++                crate::barriers::Buffer::copy_after(&to.buffer, crate::barriers::ACCESS_COPY_DEST),
++            ],
++        );
++    }
+     true
+ }
+ 
+@@ -1552,9 +1616,7 @@ fn owned_footprint_source(
+     data: u64,
+     bytes: u64,
+ ) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, u64)> {
+-    use windows::Win32::Graphics::Direct3D12::{
+-        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
+-    };
++    use windows::Win32::Graphics::Direct3D12::D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT;
+     let Some(shadow) = crate::shadow::find(data, bytes).filter(|s| s.left(data) >= bytes) else {
+         crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
+         return None;
+@@ -1563,11 +1625,15 @@ fn owned_footprint_source(
+     #[cfg(feature = "diagnostics")]
+     crate::regions::on_card(0, data as usize, bytes as usize);
+     let at = shadow.offset(data);
+-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
++    crate::barriers::wait_buffers(
++        list,
++        crate::barriers::Wait::CopyBefore,
++        &[crate::barriers::Buffer::copy_before(&shadow.buffer, crate::barriers::ACCESS_COPY_SOURCE)],
++    );
+     if at.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
+         return Some((shadow.buffer.clone(), at));
+     }
+-    let Some(through) = host.uav_buffer(crate::hostmem::Pool::Bind, bytes) else {
++    let Some(through) = pooled_copy_buffer(host, bytes) else {
+         crate::regions::refused(crate::regions::Refused::Copy, data as usize, bytes as usize);
+         return None;
+     };
+@@ -1575,12 +1641,15 @@ fn owned_footprint_source(
+     // above); `through` is fresh, so in the common state until this copy.
+     unsafe {
+         list.list.CopyBufferRegion(&through, 0, &shadow.buffer, at, bytes);
+-        list.list.ResourceBarrier(&[crate::host::transition(
+-            &through,
+-            D3D12_RESOURCE_STATE_COPY_DEST,
+-            D3D12_RESOURCE_STATE_COPY_SOURCE,
+-        )]);
+     }
++    crate::barriers::record_buffers(
++        &list.list7,
++        &[crate::barriers::Buffer::copy_between(
++            &through,
++            crate::barriers::ACCESS_COPY_DEST,
++            crate::barriers::ACCESS_COPY_SOURCE,
++        )],
++    );
+     list.keep(&through);
+     Some((through, 0))
+ }
+@@ -1650,7 +1719,13 @@ fn read_back(
+         to.resource = buffer.as_raw().cast_const().cast();
+         to.footprint = placed;
+         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
+-        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
++        crate::barriers::wait_buffers(
++            list,
++            crate::barriers::Wait::CopyBefore,
++            &[crate::barriers::Buffer::copy_before(&buffer, crate::barriers::ACCESS_COPY_DEST)],
++        );
++        list.note_gpu_work();
++        list.bump_indirect_epoch();
+         // SAFETY: an open list; both locations in the host's layout, naming
+         // a live texture and the live host copy, which the list keeps; the
+         // footprint lies in the copy (checked above); the box is the
+@@ -1659,7 +1734,11 @@ fn read_back(
+             list.list
+                 .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
+         };
+-        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
++        crate::barriers::wait_buffers(
++            list,
++            crate::barriers::Wait::CopyAfter,
++            &[crate::barriers::Buffer::copy_after(&buffer, crate::barriers::ACCESS_COPY_DEST)],
++        );
+         return Ok(());
+     }
+     let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, size).ok_or("no read-back buffer")?;
+@@ -2740,6 +2819,11 @@ pub(crate) struct ValueWait {
+ }
+ 
+ impl ValueWait {
++    #[cfg(test)]
++    pub(crate) fn for_test(address: u64) -> Self {
++        Self { address, comparison: 0, reference: 0, mask: None }
++    }
++
+     /// Whether the memory holds what is waited for now.
+     /// shortcut: the comparison codes are taken to be the comparison
+     /// functions' (1 never .. 8 always, value against reference); one not
+diff --git a/crates/larp-gpu/src/meshemu.rs b/crates/larp-gpu/src/meshemu.rs
+index 85b43b2c..56b4340b 100644
+--- a/crates/larp-gpu/src/meshemu.rs
++++ b/crates/larp-gpu/src/meshemu.rs
+@@ -426,7 +426,8 @@ impl Batch {
+             l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, out);
+             l.Dispatch(JOBS / 64, 1, 1);
+         }
+-        crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
++        list.note_gpu_work();
++        crate::barriers::clamp_after(list, &scratch);
+         let passes = PASSES.fetch_add(1, Ordering::Relaxed) + 1;
+         if passes.is_power_of_two() || passes.is_multiple_of(50_000) {
+             let drawn = drawn_total();
+diff --git a/crates/larp-gpu/src/queue.rs b/crates/larp-gpu/src/queue.rs
+index 5be4776a..a7a10c01 100644
+--- a/crates/larp-gpu/src/queue.rs
++++ b/crates/larp-gpu/src/queue.rs
+@@ -42,7 +42,7 @@ struct Queue {
+ const _: () = assert!(std::mem::offset_of!(Queue, kind) == 0x10);
+ 
+ /// One thing a waiting queue holds back.
+-enum Held {
++enum Held<L = crate::list::Detached> {
+     /// The queue waits for the fence to reach the value.
+     Wait(crate::fence::FenceRef, u64),
+     /// A list of the next submission waits for a memory value.
+@@ -52,7 +52,7 @@ enum Held {
+     /// host queue (`crate::queues`) the fence value from which the card has
+     /// run what came before the bottom-of-pipe write that met a wait before
+     /// it ([`value_met`]; 0: none).
+-    Run(Vec<crate::list::Detached>, Vec<usize>, [u64; 2]),
++    Run(Vec<L>, Vec<usize>, [u64; 2]),
+     /// A signal of the queue's, due after what it holds before it.
+     Signal(crate::fence::FenceRef, u64),
+ }
+@@ -487,6 +487,59 @@ fn release_held_flagged(all: bool, by: Releaser) {
+     }
+ }
+ 
++/// Coalesces consecutive ready `Held::Run` entries at the front of `held`
++/// into `(lists, order, after)`, consuming already-met fence waits that bridge
++/// to a following ready `Held::Run` and stopping cleanly at `Held::Signal`,
++/// any unmet fence wait, and every `Held::Value`. A value wait is decided on
++/// memory the runs before it may still write: met now, it can be unmet once
++/// the earlier run has run (on the synchronous path that run ends before the
++/// next wait is checked), so it is checked after that run, never folded into
++/// the same submission.
++fn coalesce_ready_runs<L>(
++    held: &mut VecDeque<Held<L>>,
++    lists: &mut Vec<L>,
++    order: &mut Vec<usize>,
++    after: &mut [u64; 2],
++    fence_value: impl Fn(This) -> u64,
++) -> usize {
++    let mut coalesced = 0usize;
++    loop {
++        let mut scan = 0usize;
++        let mut found_run = false;
++        while scan < held.len() {
++            match &held[scan] {
++                Held::Wait(fence, value) => {
++                    if fence_value(fence.as_this()) < *value {
++                        break;
++                    }
++                    scan += 1;
++                }
++                Held::Run(..) => {
++                    found_run = true;
++                    break;
++                }
++                Held::Value(..) | Held::Signal(..) => break,
++            }
++        }
++        if !found_run {
++            break;
++        }
++        // Consumed met `Held::Wait` entries drop their `FenceRef` cleanly here.
++        held.drain(..scan);
++        let Some(Held::Run(next_lists, next_order, next_after)) = held.pop_front() else {
++            unreachable!("scan stopped at Held::Run");
++        };
++        for (b, a) in after.iter_mut().zip(next_after) {
++            *b = (*b).max(a);
++        }
++        let base = lists.len();
++        lists.extend(next_lists);
++        order.extend(next_order.into_iter().map(|i| base + i));
++        coalesced += 1;
++    }
++    coalesced
++}
++
+ /// One pass over the waiting queues, [`RELEASING`] held by the caller.
+ fn drain_held(all: bool) {
+     // Whether a queue is left standing at a memory value: the last pass
+@@ -544,7 +597,14 @@ fn drain_held(all: bool) {
+                             }
+                         }
+                     }
+-                    Held::Run(lists, order, after) => {
++                    Held::Run(mut lists, mut order, mut after) => {
++                        let coalesced = coalesce_ready_runs(
++                            &mut held,
++                            &mut lists,
++                            &mut order,
++                            &mut after,
++                            crate::fence::value,
++                        );
+                         // Diagnostics: the fed heap's check names the
+                         // lists a released part (`crate::heapfeed::Released`).
+                         #[cfg(feature = "diagnostics")]
+@@ -556,20 +616,11 @@ fn drain_held(all: bool) {
+                                 order.len()
+                             )
+                         });
+-                        // Diagnostics: the part behind this one stands at
+-                        // waits that are met already, so the two could have
+-                        // been one host submission (one wait for the card,
+-                        // each range shaders write compared once).
+                         #[cfg(feature = "diagnostics")]
+-                        {
+-                            let waits = held.iter().take_while(|h| matches!(h, Held::Value(_))).count();
+-                            if waits > 0
+-                                && matches!(held.get(waits), Some(Held::Run(..)))
+-                                && held.iter().take(waits).all(|h| matches!(h, Held::Value(w) if w.met()))
+-                            {
+-                                crate::copystat::add(crate::copystat::C::PartsTogether, 1);
+-                            }
++                        if coalesced > 0 {
++                            crate::copystat::add(crate::copystat::C::PartsTogether, coalesced as u64);
+                         }
++                        let _ = coalesced;
+                         if crate::host::late()
+                             && let Some(host) = crate::host::host()
+                         {
+@@ -1377,4 +1428,102 @@ mod tests {
+         assert_eq!(refs(gate), 1, "releasing the queue drops held fence references");
+         assert_eq!(release_com(gate), 0);
+     }
++
++    #[test]
++    fn drain_coalesces_consecutive_ready_runs_and_stops_at_signals_value_and_unmet_waits() {
++        let _guard = QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());
++        let make_fence = |initial: u64| -> This {
++            let mut out: This = std::ptr::null();
++            assert_eq!(
++                crate::fence::create(
++                    std::ptr::null(),
++                    initial,
++                    0,
++                    &crate::fence::FENCE_IIDS[0],
++                    &mut out,
++                ),
++                S_OK
++            );
++            out
++        };
++        let release_com = |obj: This| -> u32 {
++            // SAFETY: a live object of ours; slot 2 of its table is Release.
++            let rel: extern "system" fn(This) -> u32 =
++                unsafe { std::mem::transmute(*(*obj).table().add(2)) };
++            rel(obj)
++        };
++        let refs = |obj: This| -> u32 {
++            object::add_ref(obj);
++            release_com(obj)
++        };
++
++        let met_wait = make_fence(5);
++        let unmet_wait = make_fence(0);
++        let sig_fence = make_fence(0);
++
++        let mut held: VecDeque<Held<u32>> = VecDeque::from([
++            Held::Wait(crate::fence::FenceRef::retain(met_wait), 5),
++            Held::Run(vec![30, 40], vec![1, 0], [8, 2]),
++            Held::Run(vec![50], vec![0], [4, 9]),
++            Held::Signal(crate::fence::FenceRef::retain(sig_fence), 7),
++            Held::Run(vec![60], vec![0], [100, 100]),
++        ]);
++        assert_eq!(refs(met_wait), 2);
++        assert_eq!(refs(sig_fence), 2);
++
++        let mut lists = vec![10u32, 20];
++        let mut order = vec![0usize, 1];
++        let mut after = [3u64, 4];
++        let coalesced = coalesce_ready_runs(&mut held, &mut lists, &mut order, &mut after, crate::fence::value);
++        assert_eq!(coalesced, 2);
++        assert_eq!(lists, vec![10, 20, 30, 40, 50]);
++        assert_eq!(order, vec![0, 1, 3, 2, 4]);
++        assert_eq!(after, [8, 9]);
++        assert_eq!(refs(met_wait), 1, "consumed met wait must drop its fence reference");
++        assert_eq!(refs(sig_fence), 2, "unreached signal must retain its fence reference");
++        assert!(matches!(held.front(), Some(Held::Signal(_, 7))));
++        assert_eq!(held.len(), 2);
++
++        let mut wait_held: VecDeque<Held<u32>> = VecDeque::from([
++            Held::Wait(crate::fence::FenceRef::retain(unmet_wait), 2),
++            Held::Run(vec![99], vec![0], [50, 50]),
++        ]);
++        assert_eq!(refs(unmet_wait), 2);
++        assert_eq!(
++            coalesce_ready_runs(&mut wait_held, &mut lists, &mut order, &mut after, crate::fence::value),
++            0
++        );
++        assert_eq!(refs(unmet_wait), 2);
++
++        // A value wait holds the run behind it whether or not memory meets it
++        // now: the run before it may still change that memory.
++        let mut val_held: VecDeque<Held<u32>> = VecDeque::from([
++            Held::Value(crate::list::ValueWait::for_test(2)),
++            Held::Run(vec![99], vec![0], [50, 50]),
++        ]);
++        assert_eq!(
++            coalesce_ready_runs(&mut val_held, &mut lists, &mut order, &mut after, crate::fence::value),
++            0
++        );
++        assert_eq!(val_held.len(), 2);
++
++        let mut run_then_value: VecDeque<Held<u32>> = VecDeque::from([
++            Held::Run(vec![70], vec![0], [1, 1]),
++            Held::Value(crate::list::ValueWait::for_test(1)),
++            Held::Run(vec![80], vec![0], [1, 1]),
++        ]);
++        let (mut l2, mut o2, mut a2) = (vec![], vec![], [0u64, 0]);
++        assert_eq!(
++            coalesce_ready_runs(&mut run_then_value, &mut l2, &mut o2, &mut a2, crate::fence::value),
++            1
++        );
++        assert_eq!(l2, vec![70]);
++        assert!(matches!(run_then_value.front(), Some(Held::Value(_))));
++
++        drop(held);
++        drop(wait_held);
++        assert_eq!(release_com(met_wait), 0);
++        assert_eq!(release_com(unmet_wait), 0);
++        assert_eq!(release_com(sig_fence), 0);
++    }
+ }
+diff --git a/crates/larp-hle/src/modules/dstorage.rs b/crates/larp-hle/src/modules/dstorage.rs
+index 76ee9c2c..16321dee 100644
+--- a/crates/larp-hle/src/modules/dstorage.rs
++++ b/crates/larp-hle/src/modules/dstorage.rs
+@@ -23,7 +23,6 @@
+ #![allow(non_snake_case)]
+ #![allow(clippy::not_unsafe_ptr_arg_deref)]
+ 
+-use std::borrow::Cow;
+ use std::collections::{BTreeMap, HashMap, VecDeque};
+ use std::ffi::{CStr, c_char, c_void};
+ use std::os::windows::fs::FileExt;
+@@ -1298,16 +1297,18 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
+                 .map(|()| Served::Stored)
+                 .map_err(|hr| fail(hr, "copying"));
+             }
+-            let data = read_file_bytes(request)?;
+-            let kept = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.keep(&data)));
++            let data = read_file_into_scratch(request)?;
++            let bytes = data.as_slice();
++            let kept = wanted.as_ref().and_then(|w| stats::timed(Phase::Store, || w.keep(bytes)));
+             let res = stats::timed(Phase::Write, || {
+                 into_destination(request, into, size, |out| {
+-                    out.copy_from_slice(&data);
++                    out.copy_from_slice(bytes);
+                     Ok(size)
+                 })
+             })
+             .map(|()| Served::Plain)
+             .map_err(|hr| fail(hr, "copying"));
++            drop(data);
+             if res.is_ok()
+                 && let (Some(wanted), Some(kept)) = (wanted, kept)
+             {
+@@ -1337,9 +1338,10 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
+         let bytes = stored.bytes();
+         if store::check() {
+             let mut decoded = vec![0; size];
+-            let n = unpacked_source(request, bc)
+-                .and_then(|source| unpack(request, bc, tables, &source, &mut decoded))
+-                .ok();
++            let n = with_unpacked_source(request, bc, |source| {
++                unpack(request, bc, tables, source, &mut decoded)
++            })
++            .ok();
+             wanted.checked(request, bytes, n.map(|n| &decoded[..n]));
+         }
+         let n = bytes.len().min(size);
+@@ -1351,16 +1353,18 @@ fn execute(request: &Request, into: Option<&Destination>) -> Result<Served, HRES
+         })?;
+         return Ok(Served::Stored);
+     }
+-    let source = unpacked_source(request, bc)?;
+-    let mut kept = None;
+-    stats::timed(Phase::Write, || {
+-        into_destination(request, into, size, |out| {
+-            let n = unpack(request, bc, tables, &source, out)?;
+-            if let Some(wanted) = &wanted {
+-                kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
+-            }
+-            Ok(n)
+-        })
++    let kept = with_unpacked_source(request, bc, |source| {
++        let mut kept = None;
++        stats::timed(Phase::Write, || {
++            into_destination(request, into, size, |out| {
++                let n = unpack(request, bc, tables, source, out)?;
++                if let Some(wanted) = &wanted {
++                    kept = stats::timed(Phase::Store, || wanted.keep(&out[..n]));
++                }
++                Ok(n)
++            })
++        })?;
++        Ok(kept)
+     })?;
+     if let (Some(wanted), Some(kept)) = (wanted, kept) {
+         wanted.put(kept);
+@@ -1387,18 +1391,133 @@ fn file_id(request: &Request) -> Option<&store::FileId> {
+         .as_ref()
+ }
+ 
+-/// A compressed request's source as the last stage takes it: read, and
+-/// with zlib before BCPack (the console's order) inflated.
+-fn unpacked_source(request: &Request, bc: u8) -> Result<Cow<'static, [u8]>, HRESULT> {
+-    let source = read_source(request)?;
+-    if bc != 0 && request.options & ZLIB != 0 {
+-        let mut packed = vec![0; request.intermediate_size as usize];
+-        let n = inflate(&source, &mut packed)
+-            .map_err(|hr| fail_with_read(request, hr, "zlib before BCPack", Some(source.len())))?;
+-        packed.truncate(n);
+-        return Ok(Cow::Owned(packed));
++/// Largest thread-local source/intermediate scratch buffer retained between
++/// requests (#1549). Bounds per-worker RAM footprint on 16 GB hosts while
++/// eliminating steady-state `VirtualAlloc`/zero-fill churn on every `.rpf` read.
++const SCRATCH_RETAIN_CAP: usize = 16 << 20;
++
++thread_local! {
++    static SOURCE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
++    static INTERMEDIATE_SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
++}
++
++/// Reusable thread-local byte scratch for file reads and ZLIB intermediates.
++/// Outlier allocations above [`SCRATCH_RETAIN_CAP`] are never retained in TLS,
++/// and all growths are fallible (`E_OUTOFMEMORY` instead of process abort).
++struct Scratch {
++    slot: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>,
++    buf: Vec<u8>,
++    len: usize,
++}
++
++impl Scratch {
++    fn empty(slot: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>) -> Self {
++        Self { slot, buf: Vec::new(), len: 0 }
++    }
++
++    fn try_take(
++        slot: &'static std::thread::LocalKey<std::cell::RefCell<Vec<u8>>>,
++        len: usize,
++        request: &Request,
++        what: &str,
++    ) -> Result<Self, HRESULT> {
++        if len == 0 {
++            return Ok(Self::empty(slot));
++        }
++        if len > SCRATCH_RETAIN_CAP {
++            let mut buf = Vec::new();
++            buf.try_reserve_exact(len)
++                .map_err(|_| fail_with_read(request, E_OUTOFMEMORY, what, Some(0)))?;
++            buf.resize(len, 0);
++            return Ok(Self { slot, buf, len });
++        }
++        let mut buf = slot
++            .try_with(|cell| cell.try_borrow_mut().ok().map(|mut v| std::mem::take(&mut *v)))
++            .ok()
++            .flatten()
++            .unwrap_or_default();
++        if buf.len() < len {
++            if buf.capacity() < len {
++                let target = len.next_power_of_two().min(SCRATCH_RETAIN_CAP);
++                if buf.try_reserve_exact(target - buf.len()).is_err() {
++                    buf.try_reserve_exact(len - buf.len())
++                        .map_err(|_| fail_with_read(request, E_OUTOFMEMORY, what, Some(0)))?;
++                }
++            }
++            buf.resize(len, 0);
++        }
++        Ok(Self { slot, buf, len })
++    }
++
++    fn as_mut_slice(&mut self) -> &mut [u8] {
++        &mut self.buf[..self.len]
++    }
++
++    fn as_slice(&self) -> &[u8] {
++        &self.buf[..self.len]
+     }
+-    Ok(source)
++}
++
++impl Drop for Scratch {
++    fn drop(&mut self) {
++        let buf = std::mem::take(&mut self.buf);
++        if buf.capacity() <= SCRATCH_RETAIN_CAP && buf.capacity() > 0 {
++            let _ = self.slot.try_with(|cell| {
++                if let Ok(mut held) = cell.try_borrow_mut()
++                    && buf.capacity() >= held.capacity()
++                {
++                    *held = buf;
++                }
++            });
++        }
++    }
++}
++
++/// Runs `f` on a compressed request's source as the last stage takes it:
++/// borrowed zero-copy from memory or read into [`SOURCE_SCRATCH`], and with
++/// zlib before BCPack (the console's order) inflated into [`INTERMEDIATE_SCRATCH`]
++/// using the exact inflated byte count.
++fn with_unpacked_source<R>(
++    request: &Request,
++    bc: u8,
++    f: impl FnOnce(&[u8]) -> Result<R, HRESULT>,
++) -> Result<R, HRESULT> {
++    let _zone = larp_tracy::zone!("dstorage: read the source");
++    let source_size = request.source_size as usize;
++    let zlib_before_bcpack = bc != 0 && request.options & ZLIB != 0;
++    if request.options & MEMORY_SOURCE != 0 {
++        // SAFETY: the title's source holds `source_size` bytes until completion.
++        let source = unsafe { std::slice::from_raw_parts(request.source.cast(), source_size) };
++        if !zlib_before_bcpack {
++            return f(source);
++        }
++        let intermediate_size = request.intermediate_size as usize;
++        let mut packed = Scratch::try_take(
++            &INTERMEDIATE_SCRATCH,
++            intermediate_size,
++            request,
++            "allocating zlib intermediate",
++        )?;
++        let n = inflate(source, packed.as_mut_slice())
++            .map_err(|hr| fail_with_read(request, hr, "zlib before BCPack", Some(source.len())))?;
++        return f(&packed.as_slice()[..n]);
++    }
++    let src_scratch = read_file_into_scratch(request)?;
++    if !zlib_before_bcpack {
++        return f(src_scratch.as_slice());
++    }
++    let intermediate_size = request.intermediate_size as usize;
++    let mut packed = Scratch::try_take(
++        &INTERMEDIATE_SCRATCH,
++        intermediate_size,
++        request,
++        "allocating zlib intermediate",
++    )?;
++    let src_len = src_scratch.as_slice().len();
++    let n = inflate(src_scratch.as_slice(), packed.as_mut_slice())
++        .map_err(|hr| fail_with_read(request, hr, "zlib before BCPack", Some(src_len)))?;
++    drop(src_scratch);
++    f(&packed.as_slice()[..n])
+ }
+ 
+ /// The last stage into `out` (the destination's size): BCPack with
+@@ -1541,15 +1660,16 @@ fn load_bcpack_tables() -> Result<Tables, String> {
+     Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
+ }
+ 
+-/// Reads `request.source`'s file for `source_size` bytes at `offset`.
++/// Reads `request.source`'s file for `source_size` bytes at `offset` into the
++/// thread-local [`SOURCE_SCRATCH`] buffer.
+ ///
+ /// The range is checked against the file's length first: a request past the
+ /// end fails with [`END_OF_FILE`] instead of allocating the size it asked for
+ /// (a title ask can be `u32::MAX`, 4 GiB) on the way to failing.
+-fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
++fn read_file_into_scratch(request: &Request) -> Result<Scratch, HRESULT> {
+     let size = request.source_size as usize;
+     if size == 0 {
+-        return Ok(Vec::new());
++        return Ok(Scratch::empty(&SOURCE_SCRATCH));
+     }
+     // SAFETY: a file object we created; the title keeps it open.
+     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+@@ -1568,26 +1688,9 @@ fn read_file_bytes(request: &Request) -> Result<Vec<u8>, HRESULT> {
+     {
+         return Err(fail_with_read(request, END_OF_FILE, "source range past EOF", Some(0)));
+     }
+-    let mut bytes = Vec::new();
+-    bytes
+-        .try_reserve_exact(size)
+-        .map_err(|_| fail_with_read(request, E_OUTOFMEMORY, "allocating source", Some(0)))?;
+-    bytes.resize(size, 0);
+-    read_into(request, &mut bytes)?;
+-    Ok(bytes)
+-}
+-
+-/// A compressed request's source: borrowed from memory, or read from the
+-/// file.
+-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+-    let _zone = larp_tracy::zone!("dstorage: read the source");
+-    let size = request.source_size as usize;
+-    if request.options & MEMORY_SOURCE != 0 {
+-        // SAFETY: the title's source holds `size` bytes until completion.
+-        let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
+-        return Ok(Cow::Borrowed(bytes));
+-    }
+-    Ok(Cow::Owned(read_file_bytes(request)?))
++    let mut scratch = Scratch::try_take(&SOURCE_SCRATCH, size, request, "allocating source")?;
++    read_into(request, scratch.as_mut_slice())?;
++    Ok(scratch)
+ }
+ 
+ /// Fills `out` (the source size) from the request's file or memory.
+@@ -1999,8 +2102,8 @@ mod queue_tests {
+             offset: 2,
+             ..test_req(u32::MAX, 0)
+         };
+-        assert_eq!(read_file_bytes(&request), Err(END_OF_FILE));
+-        assert_eq!(read_source(&request).unwrap_err(), END_OF_FILE);
++        assert_eq!(read_file_into_scratch(&request).map(|_| ()), Err(END_OF_FILE));
++        assert_eq!(with_unpacked_source(&request, 0, |_| Ok(())), Err(END_OF_FILE));
+         let overflow = Request {
+             offset: u64::MAX,
+             source_size: 4,
+@@ -2010,7 +2113,7 @@ mod queue_tests {
+         assert!(matches!(execute(&overflow, Some(&Destination::Title)), Err(END_OF_FILE)));
+         assert_eq!(out, [0xa5; 4]);
+         let empty = Request { source_size: 0, ..overflow };
+-        assert!(read_file_bytes(&empty).unwrap().is_empty());
++        assert!(read_file_into_scratch(&empty).unwrap().as_slice().is_empty());
+         // A range that fits is still read, and its bytes still come back.
+         let in_range = Request { offset: 1, ..overflow };
+         assert!(matches!(execute(&in_range, Some(&Destination::Title)), Ok(Served::Plain)));
+@@ -2018,4 +2121,109 @@ mod queue_tests {
+         release::<File>(file.cast());
+         std::fs::remove_file(&path).unwrap();
+     }
++
++    fn zlib_compress(data: &[u8]) -> Vec<u8> {
++        let mut out = vec![0u8; data.len() + 64];
++        let mut deflate = zlib_rs::Deflate::new(6, true, 15);
++        let status = deflate
++            .compress(data, &mut out, zlib_rs::DeflateFlush::Finish)
++            .expect("deflate");
++        assert_eq!(status, zlib_rs::Status::StreamEnd);
++        out.truncate(deflate.total_out() as usize);
++        out
++    }
++
++    #[test]
++    fn scratch_reuses_source_and_intermediate_within_cap_and_bounds_slices() {
++        SOURCE_SCRATCH.with(|c| *c.borrow_mut() = Vec::new());
++        INTERMEDIATE_SCRATCH.with(|c| *c.borrow_mut() = Vec::new());
++
++        let temp_path = std::env::temp_dir().join(format!(
++            "larp-dstorage-scratch-{}-{:?}.bin",
++            std::process::id(),
++            std::thread::current().id()
++        ));
++        let large_bytes = vec![0xAAu8; 4096];
++        let small_bytes = vec![0x55u8; 512];
++        let mut combined = Vec::with_capacity(large_bytes.len() + small_bytes.len());
++        combined.extend_from_slice(&large_bytes);
++        combined.extend_from_slice(&small_bytes);
++        std::fs::write(&temp_path, &combined).expect("write temp file");
++        let file = std::fs::File::open(&temp_path).expect("open temp file");
++        let file_obj = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File::new(file, None));
++
++        // 1. Plain file read: grows SOURCE_SCRATCH, then reuses without exposing trailing bytes.
++        let mut dst = vec![0u8; 4096];
++        let req_large = Request {
++            destination: dst.as_mut_ptr().cast(),
++            destination_size: 4096,
++            source: file_obj.cast_const(),
++            offset: 0,
++            ..test_req(4096, 0)
++        };
++        assert!(matches!(execute(&req_large, Some(&Destination::Title)), Ok(Served::Plain)));
++        assert_eq!(dst, large_bytes);
++        let (ptr1, cap1) = SOURCE_SCRATCH.with(|c| {
++            let b = c.borrow();
++            (b.as_ptr() as usize, b.capacity())
++        });
++
++        let mut dst_small = vec![0u8; 512];
++        let req_small = Request {
++            destination: dst_small.as_mut_ptr().cast(),
++            destination_size: 512,
++            offset: 4096,
++            source_size: 512,
++            ..req_large
++        };
++        assert!(matches!(execute(&req_small, Some(&Destination::Title)), Ok(Served::Plain)));
++        assert_eq!(dst_small, small_bytes);
++        let (ptr2, cap2) = SOURCE_SCRATCH.with(|c| {
++            let b = c.borrow();
++            (b.as_ptr() as usize, b.capacity())
++        });
++        assert_eq!(ptr1, ptr2, "steady-state SOURCE_SCRATCH allocation must be reused");
++        assert_eq!(cap1, cap2);
++
++        // 2. ZLIB + BCPack intermediate: oversized intermediate_size must only expose exact inflated bytes.
++        let first_payload = vec![0x7Eu8; 1024];
++        let first_zlib = zlib_compress(&first_payload);
++        let req_z1 = Request {
++            destination_size: 1024,
++            source: first_zlib.as_ptr().cast(),
++            intermediate_size: 2048,
++            ..test_req(first_zlib.len() as u32, MEMORY_SOURCE | ZLIB | (1 << 1))
++        };
++        let seen1 = with_unpacked_source(&req_z1, 1, |s| Ok(s.to_vec())).expect("first inflate");
++        assert_eq!(seen1, first_payload);
++        let inter_ptr1 = INTERMEDIATE_SCRATCH.with(|c| c.borrow().as_ptr() as usize);
++
++        let second_payload = vec![0x23u8; 256];
++        let second_zlib = zlib_compress(&second_payload);
++        let req_z2 = Request {
++            destination_size: 256,
++            source: second_zlib.as_ptr().cast(),
++            intermediate_size: 1024,
++            ..test_req(second_zlib.len() as u32, MEMORY_SOURCE | ZLIB | (1 << 1))
++        };
++        let seen2 = with_unpacked_source(&req_z2, 1, |s| Ok(s.to_vec())).expect("second inflate");
++        assert_eq!(seen2, second_payload);
++        let inter_ptr2 = INTERMEDIATE_SCRATCH.with(|c| c.borrow().as_ptr() as usize);
++        assert_eq!(inter_ptr1, inter_ptr2, "INTERMEDIATE_SCRATCH must reuse buffer across requests");
++
++        // 3. Outlier (> SCRATCH_RETAIN_CAP) must not inflate retained TLS capacities.
++        {
++            let _outlier_src =
++                Scratch::try_take(&SOURCE_SCRATCH, SCRATCH_RETAIN_CAP + 4096, &req_large, "test outlier")
++                    .expect("outlier src");
++            let _outlier_int =
++                Scratch::try_take(&INTERMEDIATE_SCRATCH, SCRATCH_RETAIN_CAP + 4096, &req_z1, "test outlier")
++                    .expect("outlier int");
++        }
++        assert!(SOURCE_SCRATCH.with(|c| c.borrow().capacity()) <= SCRATCH_RETAIN_CAP);
++        assert!(INTERMEDIATE_SCRATCH.with(|c| c.borrow().capacity()) <= SCRATCH_RETAIN_CAP);
++
++        release::<File>(file_obj.cast());
++        let _ = std::fs::remove_file(&temp_path);
++    }
+ }
+diff --git a/crates/larp-hle/src/modules/dstorage/inflate_cache.rs b/crates/larp-hle/src/modules/dstorage/inflate_cache.rs
+index 049f681f..d20e03ae 100644
+--- a/crates/larp-hle/src/modules/dstorage/inflate_cache.rs
++++ b/crates/larp-hle/src/modules/dstorage/inflate_cache.rs
+@@ -220,14 +220,28 @@ fn serve_with_limit(request: &Request, limit: usize) -> Option<Result<Entry, HRE
+             return Ok(Entry::Decoded(decoded));
+         }
+ 
+-        let compressed = super::unpacked_source(request, 0)?;
+         let mut data = vec![0; size as usize];
+         // #820/#827: a decoder may have written part of a block when it
+         // fails, with no reliable byte count. Replay the *same* source in
+         // into_destination so the title sees those writes and the GPU is
+         // notified. Only that path retries the archive and reports failures.
+-        let Ok(n) = super::inflate(&compressed, &mut data) else {
+-            return Ok(Entry::Replay(compressed));
++        let inflated = super::with_unpacked_source(request, 0, |compressed| {
++            match super::inflate(compressed, &mut data) {
++                Ok(n) => Ok(Ok(n)),
++                Err(_) => Ok(Err(if memory {
++                    // SAFETY: the title's memory source holds `source_size` bytes until completion.
++                    let slice = unsafe {
++                        std::slice::from_raw_parts(request.source.cast::<u8>(), request.source_size as usize)
++                    };
++                    Cow::Borrowed(slice)
++                } else {
++                    Cow::Owned(compressed.to_vec())
++                })),
++            }
++        })?;
++        let n = match inflated {
++            Ok(n) => n,
++            Err(replay) => return Ok(Entry::Replay(replay)),
+         };
+         data.truncate(n);
+ 

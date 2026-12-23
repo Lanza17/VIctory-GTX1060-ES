@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "rea-agents": {
+      "command": "rea",
+      "args": ["mcp"],
+      "description": "Local Reverse Engineering Agents MCP server (morluto/rea 0.1.0, detected in Phase 0)"
+    }
+  }
+}

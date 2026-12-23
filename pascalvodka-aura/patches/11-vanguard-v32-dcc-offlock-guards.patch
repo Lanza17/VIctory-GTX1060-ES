@@ -1,0 +1,2124 @@
+diff --git a/crates/larp-gpu/src/barriers.rs b/crates/larp-gpu/src/barriers.rs
+index 879a1a7e..634866e2 100644
+--- a/crates/larp-gpu/src/barriers.rs
++++ b/crates/larp-gpu/src/barriers.rs
+@@ -44,9 +44,14 @@
+ //! - SHADER_RESOURCE becomes GENERIC_READ, and an access SHADER_RESOURCE
+ //!   in a read layout also has COPY_SOURCE, its sync COPY: a texture the
+ //!   title's shaders read is one the layer's copies read too (frame
+-//!   generation's copies of the upscaler's inputs, a cast view's copy),
+-//!   with no barrier of the layer's. A list cannot bracket such a read: it
+-//!   does not know the layout a texture has at its start.
++//!   generation's copies of the upscaler's inputs, a cast view's copy, the
++//!   diagnostics pass recorder), with no barrier of the layer's. A list
++//!   cannot bracket such a read unless this list itself transitioned every
++//!   subresource: otherwise it does not know the layout a texture has at its
++//!   start. Under opt-in `LARP_KEEP_SRV_LAYOUT=1`, `SHADER_RESOURCE` is
++//!   preserved and in-list copies (including the pass recorder) bracket only
++//!   when the layout is known from the list's own entries, skipping/refusing
++//!   the copy otherwise; any other unbracketed layer reader is not covered.
+ //! - Layout 31, the back buffer handed to the display (state 22), becomes
+ //!   the common layout with any access: the layer reads the frame from it
+ //!   there (`crate::host` `present`).
+@@ -121,7 +126,7 @@ const LAYOUT_RENDER_TARGET: u32 = 2;
+ pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
+ const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
+ const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
+-const LAYOUT_SHADER_RESOURCE: u32 = 6;
++pub(crate) const LAYOUT_SHADER_RESOURCE: u32 = 6;
+ pub(crate) const LAYOUT_COPY_SOURCE: u32 = 7;
+ pub(crate) const LAYOUT_COPY_DEST: u32 = 8;
+ const LAYOUT_RESOLVE_SOURCE: u32 = 9;
+@@ -240,11 +245,38 @@ fn written_layout(layout: u32) -> bool {
+     matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
+ }
+ 
++/// Whether `LARP_KEEP_SRV_LAYOUT=1` is enabled (opt-in, default off).
++/// When on, `LAYOUT_SHADER_RESOURCE` is preserved instead of widened to
++/// `LAYOUT_GENERIC_READ | ACCESS_COPY_SOURCE`, keeping DCC/HTILE intact on
++/// RDNA while in-list layer copies bracket explicitly via [`bracket_in_list`]
++/// when the texture's layout is known from the command list's own entries
++/// (in-list copies whose source was transitioned in an earlier list are skipped).
++pub(crate) fn keep_srv_layout() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        std::env::var("LARP_KEEP_SRV_LAYOUT")
++            .ok()
++            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true" | "yes"))
++    })
++}
++
+ /// One side of a title texture entry on the host: the layout, access and
+-/// sync of the title's `(layout, access, sync)` (the module's notes say why
+-/// each). `depth_unordered`: the texture is a depth texture the title also
+-/// asks unordered access for.
++/// sync of the title's `(layout, access, sync)`. By default
++/// `LAYOUT_SHADER_RESOURCE` widens to `LAYOUT_GENERIC_READ | ACCESS_COPY_SOURCE`;
++/// when `LARP_KEEP_SRV_LAYOUT=1` is set, the title's exact layout is kept
++/// (preserving GPU DCC/HTILE compression) and in-list layer copy readers
++/// bracket explicitly via [`bracket_in_list`] (`larpcity/larp` #5502).
+ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
++    side_with(layout, access, sync, depth_unordered, keep_srv_layout())
++}
++
++fn side_with(
++    layout: u32,
++    access: u32,
++    sync: u32,
++    depth_unordered: bool,
++    keep_srv: bool,
++) -> (u32, u32, u32) {
+     // (ALL names every stage: no other bit goes with it. NONE goes with no
+     // access.)
+     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
+@@ -257,7 +289,7 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
+                 (LAYOUT_COMMON, ACCESS_COMMON, with_copy(sync))
+             }
+         }
+-        LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => {
++        LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ if !keep_srv => {
+             let layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
+             if access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 {
+                 (layout, access | ACCESS_COPY_SOURCE, with_copy(sync))
+@@ -437,7 +469,45 @@ pub(crate) fn srv_to_uav_around(texture: &ID3D12Resource) -> [Texture; 2] {
+     ]
+ }
+ 
+-/// Diagnostics (the pass recorder's and the capture's copies inside a
++/// The texture barriers that bracket an in-list layer read/copy on `texture`
++/// inside a title command list `list` (`dlssfg::dispatched` or `texture::alias`)
++/// when `LARP_KEEP_SRV_LAYOUT=1` preserves `LAYOUT_SHADER_RESOURCE`
++/// (`larpcity/larp` #5502, GPL-3.0-or-later).
++///
++/// Returns `Some((there, back, depth_read))` where `depth_read` is true when
++/// any subresource is in `LAYOUT_DEPTH_STENCIL_READ`. Returns `None` when
++/// `LARP_KEEP_SRV_LAYOUT=1` is active and this command list has not
++/// established the layout of every subresource of `texture` — callers must
++/// skip the copy rather than emit a guessed `LayoutBefore`.
++pub(crate) fn bracket_in_list(
++    list: &HostList,
++    texture: &crate::resource::HostTexture,
++    access: u32,
++) -> Option<(Vec<Texture>, Vec<Texture>, bool)> {
++    if !keep_srv_layout() || texture.rest().is_some() {
++        return Some((Vec::new(), Vec::new(), false));
++    }
++    let layouts = list.layouts_for_read_copy(texture)?;
++    let mut there = Vec::new();
++    let mut back = Vec::new();
++    let mut depth_read = false;
++    for (sub, layout) in layouts {
++        if layout == LAYOUT_DEPTH_STENCIL_READ {
++            depth_read = true;
++        }
++        if holds(layout, access) {
++            continue;
++        }
++        let [to, from] = around(&texture.texture, sub, layout, access);
++        there.push(to);
++        back.push(from);
++    }
++    #[cfg(feature = "diagnostics")]
++    stats::add(stats::BRACKETS, there.len() as u64);
++    Some((there, back, depth_read))
++}
++
++/// Diagnostics (pass recorder, which records its copies directly into the
+ /// title list): the two barriers around a copy out of the first
+ /// subresource of title texture `texture` where a command of the title's
+ /// in the list just used it with legacy state `last`
+@@ -460,6 +530,37 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
+     Some(around(texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
+ }
+ 
++/// Like [`read_first`], also bracketing subresource 0 from its exact in-list
++/// layout when `LARP_KEEP_SRV_LAYOUT=1` keeps it in a non-copy-source read
++/// layout.
++///
++/// Returns `Some(Some(pair))` when a bracket is needed, `Some(None)` when no
++/// bracket is needed, and `None` when `LARP_KEEP_SRV_LAYOUT=1` is active and
++/// subresource 0's layout is not known from `list` (caller must refuse/skip
++/// the copy rather than copy without a valid barrier).
++#[cfg(feature = "diagnostics")]
++pub(crate) fn read_first_in_list(
++    list: &HostList,
++    texture: &crate::resource::HostTexture,
++    last: u32,
++    depth: bool,
++) -> Option<Option<[Texture; 2]>> {
++    if let Some(pair) = read_first(&texture.texture, last, depth) {
++        return Some(Some(pair));
++    }
++    if !keep_srv_layout() || texture.rest().is_some() {
++        return Some(None);
++    }
++    let layouts = list.layouts_for_read_copy(texture)?;
++    let layout = layouts
++        .into_iter()
++        .find_map(|(sub, layout)| (sub == WHOLE || sub == [0, 0, 0, 0, 0, 0]).then_some(layout))?;
++    if holds(layout, ACCESS_COPY_SOURCE) {
++        return Some(None);
++    }
++    Some(Some(around(&texture.texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE)))
++}
++
+ /// One `Barrier` call of the texture barriers `barriers` into `list`, a
+ /// list of the layer's own (nothing for none).
+ pub(crate) fn record_textures(list: &ID3D12GraphicsCommandList, barriers: &[Texture]) {
+@@ -1708,8 +1809,10 @@ fn layout_holds(layout: u32) -> u32 {
+         3 => 0x8,
+         4 => 0x10 | 0x20,
+         5 => 0x20,
+-        // (GENERIC_READ on the host, [`side`].)
+-        6 => SHADER | 0x800,
++        // SHADER_RESOURCE widens to GENERIC_READ + COPY_SOURCE by default;
++        // with LARP_KEEP_SRV_LAYOUT=1 it keeps DCC/HTILE intact and brackets
++        // layer copies explicitly via `bracket` / `bracket_in_list`.
++        6 => if keep_srv_layout() { SHADER } else { SHADER | 0x800 },
+         7 => 0x800,
+         8 => 0x400,
+         9 => 0x2000,
+@@ -2399,6 +2502,37 @@ mod tests {
+         assert_eq!(side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false), (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE));
+     }
+ 
++    #[test]
++    fn shader_resource_layout_preserves_dcc_when_opted_in_and_keeps_defaults() {
++        const SYNC_PIXEL_SHADING: u32 = 0x10;
++        // Default (keep_srv=false) widens SHADER_RESOURCE to GENERIC_READ + COPY_SOURCE.
++        assert_eq!(
++            side_with(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING, false, false),
++            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_PIXEL_SHADING | SYNC_COPY),
++        );
++        // Opt-in (keep_srv=true) preserves SHADER_RESOURCE for DCC/HTILE compression.
++        assert_eq!(
++            side_with(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING, false, true),
++            (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_PIXEL_SHADING),
++        );
++        assert_eq!(
++            side_with(LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false, true),
++            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING),
++        );
++        assert_eq!(
++            side_with(LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false, true),
++            (LAYOUT_DIRECT_GENERIC_READ, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING),
++        );
++        // Default layout_holds for layout 21 (DIRECT_QUEUE_SHADER_RESOURCE) never includes COPY_SOURCE.
++        #[cfg(feature = "diagnostics")]
++        {
++            assert_eq!(layout_holds(21), 0x40 | 0x80);
++            if !keep_srv_layout() {
++                assert_eq!(layout_holds(6), 0x40 | 0x80 | 0x800);
++            }
++        }
++    }
++
+     #[test]
+     fn sync_all_is_never_combined_with_other_scopes() {
+         let (_, _, sync) = side(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_ALL | SYNC_COPY, false);
+diff --git a/crates/larp-gpu/src/descriptor.rs b/crates/larp-gpu/src/descriptor.rs
+index f976cce0..eb70411d 100644
+--- a/crates/larp-gpu/src/descriptor.rs
++++ b/crates/larp-gpu/src/descriptor.rs
+@@ -253,9 +253,17 @@ pub(crate) fn mirror_now(handle: u64) {
+ /// of single views (`desc_view_pool_free`), which has not run yet: what the
+ /// slot showed of the texture registry is over (`crate::texevents`
+ /// `slot_freed`), told before the free because the pool gives the slot to
+-/// the next view made on any thread.
++/// the next view made on any thread. While `crate::slotfree` holds frees
++/// back from the pool, a slot holding a buffer view keeps it until the
++/// slot goes back ([`view_slot_returning`]; `host::HostHeap::buffer_slot_freeing`).
+ pub fn view_slot_freeing(handle: u64) {
+     crate::texevents::slot_freed(handle);
++    if crate::slotfree::active()
++        && let Some((heap, index)) = shader_slot(handle)
++        && let Some(Some(host)) = heap.host.get()
++    {
++        host.buffer_slot_freeing(index);
++    }
+ }
+ 
+ /// The title gave the view slot at `handle` back to its pool of single
+@@ -266,7 +274,8 @@ pub fn view_slot_freeing(handle: u64) {
+ /// names no view from there on ([`view`]), and this is the only word of
+ /// it: what keeps, from pass to pass, what a slot
+ /// holding a buffer view reads (`crate::draw`'s pass over the buffer views
+-/// shaders pick by index) is told the slot changed.
++/// shaders pick by index) is told the slot changed, at once or, for a slot
++/// held back from the pool ([`view_slot_freeing`]), when it goes back.
+ pub fn view_slot_freed(handle: u64) {
+     if let Some((heap, index)) = shader_slot(handle)
+         && let Some(Some(host)) = heap.host.get()
+@@ -286,13 +295,18 @@ pub fn view_slot_freed(handle: u64) {
+ /// it a slot that showed a texture object held it until the pool handed the
+ /// slot out again. The title releases every render-size target at a change
+ /// of its settings and makes the new ones while the old slots still wait
+-/// here, so in other slots, and the old targets' memory stayed.
++/// here, so in other slots, and the old targets' memory stayed. A buffer
++/// view slot's hold ends first (`host::HostHeap::buffer_slot_returning`), so
++/// the making finds it over, and the next pass over the buffer views picked
++/// by index finds the slot changed.
+ pub(crate) fn view_slot_returning(handle: u64) {
+     if let Some((heap, index)) = shader_slot(handle)
+         && let Some(Some(host)) = heap.host.get()
+-        && host.keeps(index)
+     {
+-        mirror_now(handle);
++        host.buffer_slot_returning(index);
++        if host.keeps(index) {
++            mirror_now(handle);
++        }
+     }
+ }
+ 
+diff --git a/crates/larp-gpu/src/descriptor/host.rs b/crates/larp-gpu/src/descriptor/host.rs
+index 193c1f12..1f52933d 100644
+--- a/crates/larp-gpu/src/descriptor/host.rs
++++ b/crates/larp-gpu/src/descriptor/host.rs
+@@ -87,6 +87,15 @@ pub(crate) struct HostHeap {
+     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
+     /// buffers from the whole heap.
+     buffers: Mutex<std::collections::BTreeSet<u32>>,
++    /// Lock-free 1-bit-per-slot shadow of `buffers` membership so non-buffer
++    /// views skip locking `buffers` and `changed` (`larpcity/larp` #6652).
++    is_buffer: Box<[std::sync::atomic::AtomicU64]>,
++    /// View heaps: 1 bit per title slot, set while a buffer view slot the
++    /// title freed is held back from its pool (`crate::slotfree`): lists in
++    /// flight may still pick it by an index from before the free, so no
++    /// making lets go of its host slot or its stride until the hold ends
++    /// ([`HostHeap::buffer_slot_freeing`], [`HostHeap::buffer_slot_returning`]).
++    buffer_held: Box<[std::sync::atomic::AtomicU64]>,
+     /// Of those and of the slots that left the set: the ones written since
+     /// [`HostHeap::buffer_changes`] last took them.
+     changed: Mutex<std::collections::HashSet<u32>>,
+@@ -526,6 +535,12 @@ impl HostHeap {
+             strides,
+             shifts,
+             buffers: Mutex::default(),
++            is_buffer: (0..if sampler { 0 } else { (count as usize).div_ceil(64) })
++                .map(|_| std::sync::atomic::AtomicU64::new(0))
++                .collect(),
++            buffer_held: (0..if sampler { 0 } else { (count as usize).div_ceil(64) })
++                .map(|_| std::sync::atomic::AtomicU64::new(0))
++                .collect(),
+             changed: Mutex::default(),
+             #[cfg(feature = "diagnostics")]
+             null_why: (0..if sampler { 0 } else { slots_end })
+@@ -1476,16 +1491,80 @@ impl HostHeap {
+         self.changed.lock().unwrap_or_else(|e| e.into_inner()).contains(&index)
+     }
+ 
++    /// Lock-free read of `index`'s bit in `is_buffer` (updated under `buffers`).
++    fn is_buffer_bit(&self, index: u32) -> bool {
++        let bit = 1u64 << (index & 63);
++        self.is_buffer
++            .get((index as usize) >> 6)
++            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
++    }
++
+     /// The title gave title slot `index` back to its view pool
+     /// (`super::view_slot_freed`): if the slot is among those holding
+     /// buffer views, the next [`HostHeap::buffer_changes`] gives it, as it
+     /// does a slot written, and whatever looks at it then finds no view
+-    /// there. Counted.
++    /// there; a slot held back from the pool ([`HostHeap::buffer_slot_freeing`])
++    /// is given when its hold ends instead. Counted.
+     pub(crate) fn buffer_slot_freed(&self, index: u32) {
+         use std::sync::atomic::Ordering::Relaxed;
+         FREED_SLOTS[0].fetch_add(1, Relaxed);
++        if !self.is_buffer_bit(index) {
++            return;
++        }
+         if self.buffers.lock().unwrap_or_else(|e| e.into_inner()).contains(&index) {
+             FREED_SLOTS[1].fetch_add(1, Relaxed);
++            if !self.buffer_slot_held(index) {
++                self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
++            }
++        }
++    }
++
++    /// Whether title slot `index` is a buffer view slot the title freed that
++    /// is held back from its pool ([`HostHeap::buffer_slot_freeing`]).
++    pub(crate) fn buffer_slot_held(&self, index: u32) -> bool {
++        let bit = 1u64 << (index & 63);
++        self.buffer_held
++            .get((index as usize) >> 6)
++            .is_some_and(|w| w.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
++    }
++
++    /// Sets or clears the hold of title slot `index`; whether it was set.
++    fn set_buffer_held(&self, index: u32, held: bool) -> bool {
++        use std::sync::atomic::Ordering::AcqRel;
++        let bit = 1u64 << (index & 63);
++        let Some(w) = self.buffer_held.get((index as usize) >> 6) else {
++            return false;
++        };
++        let was = if held { w.fetch_or(bit, AcqRel) } else { w.fetch_and(!bit, AcqRel) };
++        was & bit != 0
++    }
++
++    /// The title is about to free title slot `index`, and the free is held
++    /// back from its pool until no list in flight can pick the slot
++    /// (`crate::slotfree`; told by `super::view_slot_freeing`): a slot that
++    /// holds a buffer view keeps its host slot, its stride and its place
++    /// among the buffer slots until [`HostHeap::buffer_slot_returning`],
++    /// as a slot that showed a texture keeps it (`crate::texevents::freed_held`).
++    pub(crate) fn buffer_slot_freeing(&self, index: u32) {
++        if index >= self.count {
++            return;
++        }
++        // Acquire the slot's `made` lock so any in-progress making updates
++        // `is_buffer` before we check it, and every later making observes the
++        // hold bit through the same mutex.
++        let _made = self.made.lock(index);
++        if self.is_buffer_bit(index) {
++            self.set_buffer_held(index, true);
++        }
++    }
++
++    /// `crate::slotfree` is about to give title slot `index` back to the
++    /// title's pool: a hold of [`HostHeap::buffer_slot_freeing`] ends, and a
++    /// buffer view slot is given by the next [`HostHeap::buffer_changes`],
++    /// whose look at it finds no view there and makes it null.
++    pub(crate) fn buffer_slot_returning(&self, index: u32) {
++        let was_held = self.set_buffer_held(index, false);
++        if was_held || self.is_buffer_bit(index) {
+             self.changed.lock().unwrap_or_else(|e| e.into_inner()).insert(index);
+         }
+     }
+@@ -1523,11 +1602,19 @@ impl HostHeap {
+         if stride.is_none() && self.mirror.as_ref().is_some_and(|m| !m.is_buffer(index)) {
+             return;
+         }
++        let word = (index as usize) >> 6;
++        let bit = 1u64 << (index & 63);
+         let mut buffers = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+         let was = if stride.is_some() {
++            if let Some(w) = self.is_buffer.get(word) {
++                w.fetch_or(bit, std::sync::atomic::Ordering::Release);
++            }
+             buffers.insert(index);
+             true
+         } else {
++            if let Some(w) = self.is_buffer.get(word) {
++                w.fetch_and(!bit, std::sync::atomic::Ordering::Release);
++            }
+             buffers.remove(&index)
+         };
+         if let Some(mirror) = &self.mirror {
+@@ -1924,6 +2011,12 @@ impl HostHeap {
+         // Generations start at 1, so a made slot's key is never 0.
+         let key = u64::from(generation) << 32 | u64::from(i);
+         let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
++        // A buffer view slot the title freed keeps what it shows, and its
++        // stride, until the title's pool has it back, for the lists that may
++        // pick it by an index from before the free (`larpcity/larp` #6652).
++        if view.is_none() && self.buffer_slot_held(index) {
++            return None;
++        }
+         // A slot the title freed while it showed a texture of
+         // `crate::texevents`' registry keeps showing it until the title's
+         // pool has it back, for the lists that may pick it by an index from
+@@ -4401,4 +4494,78 @@ mod tests {
+         assert_eq!(s.next, 70);
+         assert_eq!(s.take(1), None);
+     }
++
++    #[test]
++    fn a_held_freed_buffer_slot_keeps_its_view_until_it_returns() {
++        use super::{By, HostHeap, View, host};
++        if host().is_none() {
++            eprintln!("no host GPU; skipped");
++            return;
++        }
++        let heap = HostHeap::new(false, 64).expect("a host view heap");
++        let stride = |index: u32| {
++            let (_, _, data) = heap.strides.as_ref().expect("a view heap has a table of strides");
++            // SAFETY: inside the table's mapping, which the heap owns.
++            unsafe { (*data as *const u32).add(index as usize).read_volatile() }
++        };
++        let listed = |index: u32| heap.buffer_slots().contains(&index);
++        let made = |index: u32| heap.made_ready[index as usize].load(std::sync::atomic::Ordering::Relaxed);
++        let view = View::Unordered(0, 0, Some([41, 1, 0, 0, 64, 0, 0, 0, 0, 0]));
++        let (held, unheld, kept) = (5u32, 9u32, 7u32);
++        let mut records = [[0u32; 8]; 3];
++        let handles: Vec<u64> = records.iter_mut().map(|r| r.as_mut_ptr() as u64).collect();
++        for (&index, &handle) in [held, unheld, kept].iter().zip(&handles) {
++            assert!(super::super::write_record(handle, view.clone()));
++            assert!(heap.make_from(index, handle, By::Draw, false).is_some());
++            assert_ne!(made(index), 0, "slot {index} host descriptor made");
++            assert_eq!(stride(index), 4, "slot {index} made");
++            assert!(listed(index), "slot {index} made");
++        }
++        let (held_made, kept_made) = (made(held), made(kept));
++        let _ = heap.buffer_changes();
++
++        let free = |index: u32, handle: u64, hold: bool| {
++            if hold {
++                heap.buffer_slot_freeing(index);
++            }
++            // SAFETY: the record's first word, the tag, of a live array.
++            unsafe { (handle as *mut u32).write_volatile(0) };
++            heap.buffer_slot_freed(index);
++        };
++        free(held, handles[0], true);
++        free(unheld, handles[1], false);
++        let changes = heap.buffer_changes();
++        assert!(!changes.contains(&held), "a held slot is no change while held: {changes:?}");
++        assert!(changes.contains(&unheld), "a slot freed with no hold is a change: {changes:?}");
++        assert!(!changes.contains(&kept), "{changes:?}");
++        assert!(heap.buffer_slot_held(held));
++        assert!(!heap.buffer_slot_held(unheld) && !heap.buffer_slot_held(kept));
++
++        for (by, again) in [(By::Draw, false), (By::Drain, false), (By::Drain, true), (By::Write, true)] {
++            assert!(heap.make_from(held, handles[0], by, again).is_none());
++            assert_eq!(made(held), held_made, "held host descriptor nulled by {by:?}");
++            assert_eq!(stride(held), 4, "held slot made by {by:?}");
++            assert!(listed(held), "held slot made by {by:?}");
++        }
++        assert!(heap.make_from(unheld, handles[1], By::Draw, false).is_none());
++        assert_eq!(made(unheld), 0, "unheld host descriptor must be nulled");
++        assert_eq!(stride(unheld), 0);
++        assert!(!listed(unheld));
++        assert_eq!(made(kept), kept_made);
++        assert_eq!(stride(kept), 4);
++        assert!(listed(kept));
++
++        heap.buffer_slot_returning(held);
++        assert!(!heap.buffer_slot_held(held));
++        let changes = heap.buffer_changes();
++        assert!(changes.contains(&held), "a slot whose hold ended is a change: {changes:?}");
++        assert!(!changes.contains(&kept), "{changes:?}");
++        assert!(heap.make_from(held, handles[0], By::Drain, false).is_none());
++        assert_eq!(made(held), 0, "returned host descriptor must be nulled");
++        assert_eq!(stride(held), 0);
++        assert!(!listed(held));
++        assert_eq!(made(kept), kept_made);
++        assert_eq!(stride(kept), 4);
++        assert!(listed(kept));
++    }
+ }
+diff --git a/crates/larp-gpu/src/dlssfg.rs b/crates/larp-gpu/src/dlssfg.rs
+index 95576fb6..8f477cdf 100644
+--- a/crates/larp-gpu/src/dlssfg.rs
++++ b/crates/larp-gpu/src/dlssfg.rs
+@@ -674,22 +674,58 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+         return;
+     }
+     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
+-    let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
++    let (Some((depth_copy, _)), Some((vectors_copy, _))) =
++        (crate::resource::host_side(d.depth), crate::resource::host_side(d.vectors))
++    else {
+         pending_input(title_list, None);
+         return;
+     };
++    let (depth, vectors) = (&depth_copy.texture, &vectors_copy.texture);
+     let Some(copies) = input_copies(depth, vectors) else {
+         pending_input(title_list, None);
+         return;
+     };
+     const COPY_SOURCE: u32 = 0x800;
+-    crate::list::uses(list, d.depth, COPY_SOURCE);
+-    crate::list::uses(list, d.vectors, COPY_SOURCE);
+-    // SAFETY: an open host list; the title's two textures in the layouts
+-    // it hands them to its upscaler in, which shaders read and so a copy
+-    // may (`crate::barriers`); our two, which every list leaves in their
+-    // state of rest.
++    const DEPTH_READ: u32 = 0x20;
++    const NON_PIXEL_SHADER_RESOURCE: u32 = 0x40;
++    let keep_srv = crate::barriers::keep_srv_layout();
++    let (Some((mut to_copy, mut back_from_copy, depth_is_dsr)), Some((v_to, v_back, vectors_is_dsr))) = (
++        crate::barriers::bracket_in_list(list, &depth_copy, crate::barriers::ACCESS_COPY_SOURCE),
++        crate::barriers::bracket_in_list(list, &vectors_copy, crate::barriers::ACCESS_COPY_SOURCE),
++    ) else {
++        // Under `LARP_KEEP_SRV_LAYOUT=1`, skip the input copy when this list
++        // did not establish the layout of depth/vectors rather than guessing.
++        pending_input(title_list, None);
++        return;
++    };
++    to_copy.extend(v_to);
++    back_from_copy.extend(v_back);
++    // When `LARP_KEEP_SRV_LAYOUT=1`, title textures (`rest().is_none()`) are
++    // bracketed into `LAYOUT_COPY_SOURCE` below; report the matching read state
++    // (`DEPTH_READ` or `NON_PIXEL_SHADER_RESOURCE`) to `uses` so diagnostics
++    // match the actual layout. Default path reports `COPY_SOURCE` unchanged.
++    list.uses(
++        d.depth,
++        &depth_copy,
++        if keep_srv && depth_copy.rest().is_none() {
++            if depth_is_dsr { DEPTH_READ } else { NON_PIXEL_SHADER_RESOURCE }
++        } else {
++            COPY_SOURCE
++        },
++    );
++    list.uses(
++        d.vectors,
++        &vectors_copy,
++        if keep_srv && vectors_copy.rest().is_none() {
++            if vectors_is_dsr { DEPTH_READ } else { NON_PIXEL_SHADER_RESOURCE }
++        } else {
++            COPY_SOURCE
++        },
++    );
++    // SAFETY: an open host list; title textures are bracketed into a copy-source
++    // layout when needed; our two copies rest in `INPUT_REST`.
+     unsafe {
++        crate::barriers::record_textures(&list.list, &to_copy);
+         list.list.ResourceBarrier(&[
+             transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+             transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
+@@ -700,6 +736,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+             transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+             transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
+         ]);
++        crate::barriers::record_textures(&list.list, &back_from_copy);
+     }
+     list.hold(Box::new(copies.clone()));
+     COPIED.fetch_add(1, Relaxed);
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index 632a3399..f77ebaff 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -4972,6 +4972,13 @@ impl State {
+         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+         let mut alive = !GONE.load(Ordering::Relaxed) && crate::descriptor::host::device_removed().is_none();
+         for (n, &index) in slots.iter().enumerate() {
++            // A buffer view slot the title freed keeps what it reads until
++            // the title's pool has it back (`HostHeap::buffer_slot_freeing`),
++            // for lists in flight that pick it: so does its entry here, and
++            // the slot is looked at when the hold ends, which names it.
++            if host.buffer_slot_held(index) {
++                continue;
++            }
+             // For a slot of the sweep's share: whether the title wrote it
+             // since the pass began, and the counts now. Taken before the
+             // look, which may make a copy itself.
+@@ -4980,6 +4987,10 @@ impl State {
+                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
+             let handle = heap.handle(index);
+             let view = handle.and_then(|handle| host.mirror(index, handle, true));
++            // (Freed and held since the look above: the making left it.)
++            if view.is_none() && host.buffer_slot_held(index) {
++                continue;
++            }
+             let now = match (&view, handle) {
+                 (Some(view), Some(handle)) => {
+                     // Every 64 views while the device lives (a cheap query).
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index a90a8e1f..cf2dd60d 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -8813,6 +8813,18 @@ impl Host {
+                         find(&mut seen, &mut seen_idx, from),
+                         find(&mut seen, &mut seen_idx, into),
+                     ) {
++                        if f == i {
++                            // Whole-resource state transitions cannot legally represent a
++                            // simultaneous COPY_SOURCE + COPY_DEST self-copy; refuse it
++                            // rather than emit an invalid D3D12 barrier (larp #4404).
++                            static SAID_SELF_COPY: std::sync::atomic::AtomicBool =
++                                std::sync::atomic::AtomicBool::new(false);
++                            if !SAID_SELF_COPY.swap(true, std::sync::atomic::Ordering::Relaxed) {
++                                tracing::error!("mips_send: skipping invalid same-resource Op::Copy (said once)");
++                            }
++                            debug_assert_ne!(f, i, "mips_send: Op::Copy from and into must be distinct Hosted textures");
++                            continue;
++                        }
+                         resolved.push(ResolvedOp::Copy { op_idx, from: f, into: i });
+                     }
+                 }
+@@ -12785,6 +12797,55 @@ impl HostList {
+         self.texture_writes.load(Ordering::Relaxed)
+     }
+ 
++    /// Read-only check for [`crate::texture::alias`]: whether `placed` has not
++    /// been copied in this list yet or `source` was last used outside
++    /// `TEXTURE_READ`, without mutating `first_use` or `uses` bookkeeping.
++    pub(crate) fn needs_alias_copy(
++        &self,
++        placed: usize,
++        source: Option<&std::sync::Arc<crate::resource::HostTexture>>,
++    ) -> bool {
++        if !self.deferred().textures.contains(&placed) {
++            return true;
++        }
++        let Some(copy) = source else {
++            return false;
++        };
++        let copy_ptr = std::sync::Arc::as_ptr(copy) as usize;
++        let slot = used_lately_slot(copy_ptr);
++        if !cfg!(feature = "diagnostics")
++            && copy.rest().is_none()
++            && self.used_lately_copy[slot].load(Ordering::Relaxed) == copy_ptr
++            && use_class(self.used_lately_wanted[slot].load(Ordering::Relaxed)) == TEXTURE_READ
++        {
++            return false;
++        }
++        let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
++        named.get(&copy_ptr).is_none_or(|n| n.last != TEXTURE_READ)
++    }
++
++    /// Per-subresource host layouts of `copy` established by this command list's
++    /// own entries, for bracketing an in-list layer copy read while keeping
++    /// `LAYOUT_SHADER_RESOURCE` intact (`LARP_KEEP_SRV_LAYOUT=1`).
++    ///
++    /// Returns `None` if any subresource was not transitioned in this list
++    /// (its layout at execution time depends on submission order and cannot be
++    /// known at record time).
++    pub(crate) fn layouts_for_read_copy(
++        &self,
++        copy: &crate::resource::HostTexture,
++    ) -> Option<Vec<([u32; 6], u32)>> {
++        let in_list: Vec<([u32; 6], u32)> = {
++            let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
++            entries
++                .iter()
++                .filter(|(held, _, _)| std::ptr::eq(std::sync::Arc::as_ptr(held), copy))
++                .map(|(_, sub, stated)| (*sub, *stated))
++                .collect()
++        };
++        resolve_layouts_for_read_copy(copy.shape(), &in_list)
++    }
++
+     /// Notes that this list recorded a ray-tracing traversal read so cross-queue
+     /// submissions carrying RT structure/positions writes are ordered against it.
+     pub(crate) fn note_rt_read(&self) {
+@@ -18754,6 +18815,114 @@ mod mips_retire_batch_tests {
+     }
+ }
+ 
++/// Pure subresource-layout resolver backing [`HostList::layouts_for_read_copy`].
++///
++/// Only uses transitions recorded in this command list (`in_list`). Returns
++/// `None` whenever any subresource's layout was not established in this list so
++/// callers never emit an enhanced barrier with a guessed `LayoutBefore`.
++fn resolve_layouts_for_read_copy(
++    shape: [u32; 3],
++    in_list: &[([u32; 6], u32)],
++) -> Option<Vec<([u32; 6], u32)>> {
++    if in_list.is_empty() {
++        return None;
++    }
++    let [mips, slices, planes] = shape;
++    let total = mips.checked_mul(slices)?.checked_mul(planes)? as usize;
++    if total == 0 {
++        return None;
++    }
++    let mut all: Option<u32> = None;
++    let mut each: Vec<Option<u32>> = Vec::new();
++    for &(sub, layout) in in_list {
++        if sub[1] == 0 && sub[0] == u32::MAX {
++            all = Some(layout);
++            each.clear();
++            continue;
++        }
++        if each.is_empty() {
++            if all == Some(layout) {
++                continue;
++            }
++            each = vec![all; total];
++            all = None;
++        }
++        if sub[1] == 0 {
++            if let Some(slot) = each.get_mut(sub[0] as usize) {
++                *slot = Some(layout);
++            }
++        } else {
++            for plane in sub[4]..sub[4].saturating_add(sub[5]).min(planes) {
++                for slice in sub[2]..sub[2].saturating_add(sub[3]).min(slices) {
++                    for mip in sub[0]..sub[0].saturating_add(sub[1]).min(mips) {
++                        let idx = (mip + slice * mips + plane * mips * slices) as usize;
++                        if let Some(slot) = each.get_mut(idx) {
++                            *slot = Some(layout);
++                        }
++                    }
++                }
++            }
++        }
++    }
++    if !each.is_empty() {
++        let resolved: Option<Vec<_>> = each
++            .into_iter()
++            .enumerate()
++            .map(|(i, l)| l.map(|layout| ([i as u32, 0, 0, 0, 0, 0], layout)))
++            .collect();
++        resolved
++    } else {
++        all.map(|layout| vec![(crate::barriers::WHOLE, layout)])
++    }
++}
++
++#[cfg(test)]
++mod read_copy_layout_tests {
++    use super::*;
++    use crate::barriers::{LAYOUT_COPY_SOURCE, LAYOUT_SHADER_RESOURCE, WHOLE};
++
++    #[test]
++    fn layouts_for_read_copy_requires_known_in_list_transitions() {
++        const LAYOUT_GENERIC_READ: u32 = 1;
++
++        assert_eq!(resolve_layouts_for_read_copy([1, 1, 1], &[]), None);
++        assert_eq!(
++            resolve_layouts_for_read_copy([2, 1, 1], &[([0, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE)]),
++            None,
++        );
++        assert_eq!(
++            resolve_layouts_for_read_copy([2, 1, 1], &[(WHOLE, LAYOUT_SHADER_RESOURCE)]),
++            Some(vec![(WHOLE, LAYOUT_SHADER_RESOURCE)]),
++        );
++        let range = [1, 1, 0, 2, 0, 1];
++        assert_eq!(
++            resolve_layouts_for_read_copy(
++                [2, 2, 1],
++                &[(WHOLE, LAYOUT_SHADER_RESOURCE), (range, LAYOUT_GENERIC_READ)],
++            ),
++            Some(vec![
++                ([0, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE),
++                ([1, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ),
++                ([2, 0, 0, 0, 0, 0], LAYOUT_SHADER_RESOURCE),
++                ([3, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ),
++            ]),
++        );
++        assert_eq!(
++            resolve_layouts_for_read_copy(
++                [2, 1, 1],
++                &[
++                    ([0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE),
++                    ([1, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ),
++                ],
++            ),
++            Some(vec![
++                ([0, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE),
++                ([1, 0, 0, 0, 0, 0], LAYOUT_GENERIC_READ),
++            ]),
++        );
++    }
++}
++
+ #[cfg(test)]
+ mod removal_report_tests {
+     use super::*;
+diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
+index 7bb78084..73701705 100644
+--- a/crates/larp-gpu/src/list.rs
++++ b/crates/larp-gpu/src/list.rs
+@@ -1286,6 +1286,7 @@ fn unlike(dst: This, src: This) -> bool {
+ 
+ extern "system" fn copy_resource(this: This, dst: This, src: This) {
+     let _zone = larp_tracy::zone_fine!("list: copy resource");
++    use windows::core::Interface;
+     corner_ends(this);
+     let Some(list) = host_list(this) else {
+         return;
+@@ -1294,7 +1295,7 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
+         crate::resource::host_resource(dst),
+         crate::resource::host_resource(src),
+     ) {
+-        if unlike(dst, src) {
++        if to.as_raw() == from.as_raw() || unlike(dst, src) {
+             return;
+         }
+         // A source the title fills holds what its statements put there
+@@ -1335,6 +1336,43 @@ pub(crate) struct CopyLocation {
+     footprint: crate::resource::PlacedFootprint,
+ }
+ 
++/// Subresource index encoded in `CopyLocation` when `kind == 0`
++/// (`D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX`).
++fn copy_location_subresource(location: &CopyLocation) -> Option<u32> {
++    (location.kind == 0).then_some(location.footprint.offset as u32)
++}
++
++/// Whether copying from `src_subresource` (`source_box`) to `dst_subresource`
++/// at `(x, y, z)` on the same texture must be skipped: full-subresource copies
++/// (`None`), degenerate/empty boxes (`min >= max`), or overlapping regions on
++/// the same subresource (`larpcity/larp` #6533).
++fn same_subresource_copy_conflicts(
++    dst_subresource: u32,
++    src_subresource: u32,
++    x: u32,
++    y: u32,
++    z: u32,
++    source_box: Option<[u32; 6]>,
++) -> bool {
++    if dst_subresource != src_subresource {
++        return false;
++    }
++    let Some([left, top, front, right, bottom, back]) = source_box else {
++        return true;
++    };
++    if left >= right || top >= bottom || front >= back {
++        return true;
++    }
++    let overlaps_1d = |src_min: u32, src_max: u32, dst_min: u32| -> bool {
++        let extent = u64::from(src_max - src_min);
++        let dst_max = u64::from(dst_min) + extent;
++        u64::from(src_min) < dst_max && u64::from(dst_min) < u64::from(src_max)
++    };
++    overlaps_1d(left, right, x)
++        && overlaps_1d(top, bottom, y)
++        && overlaps_1d(front, back, z)
++}
++
+ /// Texture to texture on the GPU; buffer to texture through an upload
+ /// buffer filled at submission. Texture to buffer (read back) is not done
+ /// yet.
+@@ -1432,6 +1470,17 @@ extern "system" fn copy_texture_region(
+         let Some(texture) = crate::resource::host_resource(src.resource) else {
+             return;
+         };
++        if to.as_raw() == texture.as_raw()
++            && let (Some(dst_sub), Some(src_sub)) =
++                (copy_location_subresource(&dst), copy_location_subresource(&src))
++        {
++            // SAFETY: `source_box`, when non-null, points to a readable title
++            // `D3D12_BOX` (`[u32; 6]`), as required by `CopyTextureRegion`.
++            let src_box = unsafe { source_box.as_ref() }.copied();
++            if same_subresource_copy_conflicts(dst_sub, src_sub, x, y, z, src_box) {
++                return;
++            }
++        }
+         #[cfg(feature = "diagnostics")]
+         if crate::texture::title_written(texture) {
+             crate::texture::used(src.resource);
+@@ -1466,7 +1515,16 @@ extern "system" fn copy_texture_region(
+             None => list.note_op(text),
+         }
+     }
+-    const _: () = assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
++    const _: () = {
++        assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
++        assert!(
++            std::mem::offset_of!(CopyLocation, footprint)
++                == std::mem::offset_of!(D3D12_TEXTURE_COPY_LOCATION, Anonymous)
++        );
++        assert!(std::mem::offset_of!(crate::resource::PlacedFootprint, offset) == 0);
++        assert!(size_of::<[u32; 6]>() == size_of::<D3D12_BOX>());
++        assert!(align_of::<[u32; 6]>() == align_of::<D3D12_BOX>());
++    };
+     list.note_gpu_work();
+     list.bump_indirect_epoch();
+     // SAFETY: an open list; both locations in the host's layout, naming
+@@ -1841,6 +1899,13 @@ extern "system" fn clear_rtv(
+     }
+ }
+ 
++/// Depth (1) and stencil (2) bits accepted by `ClearDepthStencilView`.
++/// Zero means neither plane is cleared and the call is a D3D12-invalid no-op.
++fn dsv_clear_flags(flags: u32) -> Option<i32> {
++    let clear = (flags & 3) as i32;
++    (clear != 0).then_some(clear)
++}
++
+ /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
+ /// flags: 1 depth, 2 stencil.
+ extern "system" fn clear_dsv(
+@@ -1854,6 +1919,9 @@ extern "system" fn clear_dsv(
+ ) {
+     let _zone = larp_tracy::zone_fine!("list: clear");
+     use windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_FLAGS;
++    let Some(clear_flags) = dsv_clear_flags(flags) else {
++        return;
++    };
+     let (Some(list), Some(record)) = (host_list(this), crate::descriptor::dsv_record(handle))
+     else {
+         return;
+@@ -1892,7 +1960,7 @@ extern "system" fn clear_dsv(
+     // SAFETY: an open list, a fresh view of a live texture.
+     unsafe {
+         list.list
+-            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
++            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(clear_flags), depth, stencil, rects)
+     };
+ }
+ 
+@@ -2054,6 +2122,19 @@ extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
+ /// run on the host GPU; their results are plausible values, not measured
+ /// ones (time spans come out as the submission's length). The title
+ /// resolves none of them.
++/// Checked alignment and bounds test for `ResolveQueryData`:
++/// `AlignedDestinationBufferOffset` must be 8-byte aligned and
++/// `offset + count * elem_bytes <= size`.
++fn resolve_range_fits(offset: u64, count: u64, elem_bytes: u64, size: u64) -> bool {
++    if !offset.is_multiple_of(8) {
++        return false;
++    }
++    count
++        .checked_mul(elem_bytes)
++        .and_then(|total| offset.checked_add(total))
++        .is_some_and(|end| end <= size)
++}
++
+ extern "system" fn resolve_queries(
+     this: This,
+     heap: This,
+@@ -2070,7 +2151,7 @@ extern "system" fn resolve_queries(
+         return;
+     };
+     if let Some((answers, at)) = crate::query::resolved(heap, kind, first, count) {
+-        if offset + at.len() as u64 * 8 > size {
++        if !resolve_range_fits(offset, at.len() as u64, 8, size) {
+             return;
+         }
+         if let Some(list) = host_list(this) {
+@@ -2090,7 +2171,7 @@ extern "system" fn resolve_queries(
+         PIPELINE_STATISTICS => (Written::Value(0), 88),
+         _ => (Written::Value(0), 16),
+     };
+-    if offset + u64::from(count) * bytes > size {
++    if !resolve_range_fits(offset, u64::from(count), bytes, size) {
+         return;
+     }
+     for i in 0..u64::from(count) {
+@@ -2476,10 +2557,38 @@ mod state {
+ }
+ 
+ fn count_draw() {
+-    DRAWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++    my_list_counter_shard().draws.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+     crate::framewaits::happened(crate::framewaits::Then::Draw);
+ }
+ 
++/// The byte range read by the supported single-argument host signatures.
++/// Padded records are allowed, but each record must contain its argument and
++/// stay 4-byte aligned (`larpcity/larp` #6533).
++fn indirect_record_bytes(args: &[[u32; 4]], stride: u32, max: u32) -> Option<u64> {
++    let [[kind, ..]] = args else {
++        return None;
++    };
++    let minimum = match *kind {
++        0 => 16,            // draw
++        1 => 20,            // indexed draw
++        2 | 10 | 105 => 12, // dispatch, mesh, single-pass dispatch
++        _ => return None,
++    };
++    (max != 0 && stride >= minimum && stride.is_multiple_of(4))
++        .then(|| u64::from(stride) * u64::from(max))
++}
++
++/// Validates an indirect arguments or count buffer offset and byte extent
++/// against the buffer's own size without integer overflow.
++fn indirect_buffer_address(base: u64, width: u64, offset: u64, bytes: u64) -> Option<u64> {
++    if bytes == 0 || !offset.is_multiple_of(4) || offset.checked_add(bytes)? > width {
++        return None;
++    }
++    let address = base.checked_add(offset)?;
++    address.checked_add(bytes)?;
++    Some(address)
++}
++
+ /// `ExecuteIndirect(signature, max count, arguments, offset, count buffer,
+ /// offset)`. The title's signatures (title+0x2479466)
+ /// hold one argument each: draw (stride 16), indexed draw (20), dispatch
+@@ -2499,12 +2608,19 @@ extern "system" fn execute_indirect(
+     count_offset: u64,
+ ) {
+     let _zone = larp_tracy::zone_fine!("list: ExecuteIndirect");
++    if max == 0 {
++        return;
++    }
+     count_draw();
+     let Some((stride, args)) = crate::signature::layout(signature) else {
+         return;
+     };
+-    let address = crate::resource::buffer_bytes(arguments).map(|(p, _)| p as u64 + offset);
+-    let counter = crate::resource::buffer_bytes(count).map(|(p, _)| p as u64 + count_offset);
++    let address = indirect_record_bytes(args, stride, max).and_then(|bytes| {
++        crate::resource::buffer_bytes(arguments)
++            .and_then(|(p, width)| indirect_buffer_address(p as u64, width, offset, bytes))
++    });
++    let counter = crate::resource::buffer_bytes(count)
++        .and_then(|(p, width)| indirect_buffer_address(p as u64, width, count_offset, 4));
+     let mut ran = false;
+     if let ([[kind, ..]], Some(address)) = (args, address)
+         && (count.is_null() || counter.is_some())
+@@ -2560,17 +2676,56 @@ pub(crate) fn take_indirect() -> u64 {
+     INDIRECT.swap(0, std::sync::atomic::Ordering::Relaxed)
+ }
+ static INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++/// Cache-line-padded per-thread shards for title list draw/dispatch counters so
++/// concurrent recording threads never bounce a single cache line on every draw.
++const LIST_COUNTER_SHARDS: usize = 16;
++
++#[repr(align(128))]
++struct ListCounterShard {
++    draws: std::sync::atomic::AtomicU64,
++    dispatches: std::sync::atomic::AtomicU64,
++}
++
++static LIST_COUNTERS: [ListCounterShard; LIST_COUNTER_SHARDS] = [const {
++    ListCounterShard {
++        draws: std::sync::atomic::AtomicU64::new(0),
++        dispatches: std::sync::atomic::AtomicU64::new(0),
++    }
++}; LIST_COUNTER_SHARDS];
++
++#[inline]
++fn my_list_counter_shard() -> &'static ListCounterShard {
++    use std::sync::atomic::{AtomicUsize, Ordering};
++    static NEXT: AtomicUsize = AtomicUsize::new(0);
++    thread_local! {
++        static IDX: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
++    }
++    let idx = IDX.with(|c| {
++        let mut v = c.get();
++        if v == usize::MAX {
++            v = NEXT.fetch_add(1, Ordering::Relaxed) & (LIST_COUNTER_SHARDS - 1);
++            c.set(v);
++        }
++        v
++    });
++    &LIST_COUNTERS[idx]
++}
++
+ fn count_dispatch() {
+-    DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
++    my_list_counter_shard().dispatches.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+ }
+-static DRAWS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+-static DISPATCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+ 
+ /// Draws (any kind, mesh and indirect included) and compute dispatches
+ /// recorded since the last call.
+ pub(crate) fn take_counts() -> (u64, u64) {
+     use std::sync::atomic::Ordering::Relaxed;
+-    (DRAWS.swap(0, Relaxed), DISPATCHES.swap(0, Relaxed))
++    let mut draws = 0u64;
++    let mut dispatches = 0u64;
++    for shard in &LIST_COUNTERS {
++        draws += shard.draws.swap(0, Relaxed);
++        dispatches += shard.dispatches.swap(0, Relaxed);
++    }
++    (draws, dispatches)
+ }
+ 
+ /// A GPU wait for a memory value: the list's commands after it run when
+@@ -3014,3 +3169,111 @@ pub(crate) fn submitted_as(this: This) -> This {
+ 
+ #[cfg(test)]
+ mod wait_tests;
++
++#[cfg(test)]
++mod spec_guard_tests {
++    use super::{
++        dsv_clear_flags, indirect_buffer_address, indirect_record_bytes, resolve_range_fits,
++        same_subresource_copy_conflicts,
++    };
++
++    #[test]
++    fn same_subresource_copy_conflicts_enforces_subresource_and_box_overlap() {
++        assert!(!same_subresource_copy_conflicts(1, 0, 0, 0, 0, None));
++        assert!(!same_subresource_copy_conflicts(1, 0, 0, 0, 0, Some([0, 0, 0, 64, 64, 1])));
++
++        assert!(same_subresource_copy_conflicts(0, 0, 0, 0, 0, None));
++        assert!(same_subresource_copy_conflicts(0, 0, 64, 0, 0, None));
++        assert!(same_subresource_copy_conflicts(0, 0, 64, 0, 0, Some([0, 0, 0, 0, 16, 1])));
++        assert!(same_subresource_copy_conflicts(0, 0, 64, 0, 0, Some([8, 0, 0, 4, 16, 1])));
++        assert!(same_subresource_copy_conflicts(0, 0, 0, 64, 0, Some([0, 16, 0, 16, 16, 1])));
++        assert!(same_subresource_copy_conflicts(0, 0, 0, 0, 1, Some([0, 0, 2, 16, 16, 1])));
++
++        assert!(!same_subresource_copy_conflicts(0, 0, 64, 0, 0, Some([0, 0, 0, 64, 64, 1])));
++        assert!(!same_subresource_copy_conflicts(0, 0, 0, 64, 0, Some([0, 0, 0, 64, 64, 1])));
++        assert!(!same_subresource_copy_conflicts(0, 0, 0, 0, 1, Some([0, 0, 0, 64, 64, 1])));
++        assert!(!same_subresource_copy_conflicts(0, 0, 0, 0, 0, Some([64, 0, 0, 128, 64, 1])));
++
++        assert!(same_subresource_copy_conflicts(0, 0, 0, 0, 0, Some([0, 0, 0, 64, 64, 1])));
++        assert!(same_subresource_copy_conflicts(0, 0, 32, 32, 0, Some([0, 0, 0, 64, 64, 1])));
++        assert!(same_subresource_copy_conflicts(0, 0, 0, 0, 0, Some([32, 32, 0, 96, 96, 1])));
++
++        assert!(!same_subresource_copy_conflicts(0, 0, u32::MAX - 2, 0, 0, Some([0, 0, 0, 8, 1, 1])));
++        assert!(same_subresource_copy_conflicts(0, 0, u32::MAX - 4, 0, 0, Some([u32::MAX - 8, 0, 0, u32::MAX, 1, 1])));
++    }
++
++    #[test]
++    fn dsv_clear_flags_rejects_zero_and_keeps_depth_stencil_bits() {
++        assert_eq!(dsv_clear_flags(0), None);
++        assert_eq!(dsv_clear_flags(0x8000_0000), None);
++        assert_eq!(dsv_clear_flags(0xFFFF_FFFC), None);
++        assert_eq!(dsv_clear_flags(1), Some(1));
++        assert_eq!(dsv_clear_flags(2), Some(2));
++        assert_eq!(dsv_clear_flags(3), Some(3));
++        assert_eq!(dsv_clear_flags(0xFFFF_FFFF), Some(3));
++    }
++
++    #[test]
++    fn resolve_range_fits_rejects_unaligned_overflow_and_out_of_bounds() {
++        assert!(resolve_range_fits(0, 4, 8, 32));
++        assert!(resolve_range_fits(16, 2, 8, 32));
++        assert!(resolve_range_fits(0, 1, 88, 88));
++        assert!(resolve_range_fits(8, 0, 8, 8));
++        assert!(!resolve_range_fits(4, 1, 8, 32));
++        assert!(!resolve_range_fits(1, 1, 8, 32));
++        assert!(!resolve_range_fits(7, 1, 8, 32));
++        assert!(!resolve_range_fits(24, 2, 8, 32));
++        assert!(!resolve_range_fits(u64::MAX - 7, 1, 8, u64::MAX));
++        assert!(!resolve_range_fits(0, u64::MAX, 88, u64::MAX));
++    }
++
++    #[test]
++    fn indirect_record_bytes_validates_stride_alignment_and_max() {
++        assert_eq!(indirect_record_bytes(&[[0, 0, 0, 0]], 16, 4), Some(64));
++        assert_eq!(indirect_record_bytes(&[[0, 0, 0, 0]], 24, 2), Some(48));
++        assert_eq!(indirect_record_bytes(&[[1, 0, 0, 0]], 20, 2), Some(40));
++        assert_eq!(indirect_record_bytes(&[[2, 0, 0, 0]], 12, 3), Some(36));
++        assert_eq!(indirect_record_bytes(&[[10, 0, 0, 0]], 12, 2), Some(24));
++        assert_eq!(indirect_record_bytes(&[[105, 0, 0, 0]], 16, 1), Some(16));
++        assert_eq!(indirect_record_bytes(&[[0, 0, 0, 0]], 16, 0), None);
++        assert_eq!(indirect_record_bytes(&[[1, 0, 0, 0]], 16, 1), None);
++        assert_eq!(indirect_record_bytes(&[[2, 0, 0, 0]], 8, 1), None);
++        assert_eq!(indirect_record_bytes(&[[0, 0, 0, 0]], 18, 1), None);
++        assert_eq!(indirect_record_bytes(&[], 16, 1), None);
++        assert_eq!(indirect_record_bytes(&[[0, 0, 0, 0], [1, 0, 0, 0]], 32, 1), None);
++        assert_eq!(indirect_record_bytes(&[[99, 0, 0, 0]], 16, 1), None);
++    }
++
++    #[test]
++    fn indirect_buffer_address_checks_alignment_width_and_overflow() {
++        assert_eq!(indirect_buffer_address(0x1000, 64, 16, 32), Some(0x1010));
++        assert_eq!(indirect_buffer_address(0x1000, 64, 32, 32), Some(0x1020));
++        assert_eq!(indirect_buffer_address(0x1000, 64, 0, 0), None);
++        assert_eq!(indirect_buffer_address(0x1000, 64, 2, 16), None);
++        assert_eq!(indirect_buffer_address(0x1000, 64, 48, 32), None);
++        assert_eq!(indirect_buffer_address(u64::MAX - 8, 64, 16, 16), None);
++        assert_eq!(indirect_buffer_address(0x1000, 64, u64::MAX, 4), None);
++    }
++
++    #[test]
++    fn sharded_list_counters_sum_exact_across_threads() {
++        use super::{count_dispatch, count_draw, take_counts};
++        // Drain any prior counts from unrelated tests before sampling.
++        let _ = take_counts();
++        const THREADS: u64 = 6;
++        const N: u64 = 10_000;
++        std::thread::scope(|s| {
++            for _ in 0..THREADS {
++                s.spawn(|| {
++                    for _ in 0..N {
++                        count_draw();
++                        count_dispatch();
++                    }
++                });
++            }
++        });
++        let (draws, dispatches) = take_counts();
++        assert!(draws >= THREADS * N, "draws {draws} < {}", THREADS * N);
++        assert!(dispatches >= THREADS * N, "dispatches {dispatches} < {}", THREADS * N);
++    }
++}
+diff --git a/crates/larp-gpu/src/ownedslab.rs b/crates/larp-gpu/src/ownedslab.rs
+index 89b40e24..de63be6d 100644
+--- a/crates/larp-gpu/src/ownedslab.rs
++++ b/crates/larp-gpu/src/ownedslab.rs
+@@ -25,6 +25,15 @@
+ //! copy is committed on its own until copies are let go. So the heaps
+ //! kept never pass twice the most bytes of copies alive at once, the slack
+ //! and the heap being filled; a committed buffer each kept the bytes alive.
++//!
++//! **Concurrent misses (`larpcity/larp` #6433).** A miss reserves the
++//! candidate heap's bytes (`Counts::reserved`) under the mutex, counted with
++//! `kept`, before releasing it to call `make` (`ID3D12Device::CreateHeap`).
++//! A burst of misses therefore cannot all pass [`may_grow`] with nothing
++//! counted as in flight and commit 16 MiB heaps at once past the budget. The
++//! heap placed in now stays in place across `make` while copies still hold
++//! it, so its tail can serve smaller concurrent copies. Any drained or
++//! replaced heap is dropped only after the slab mutex is released.
+ 
+ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+ use std::sync::{Arc, Mutex};
+@@ -43,19 +52,30 @@ const ALIGN: u64 = 1 << 16;
+ /// What the heaps kept may hold past twice the copies alive.
+ const SLACK: u64 = 64 << 20;
+ 
+-/// The bytes of copies placed and alive, and of the heaps that hold them
+-/// (with the one placed in now).
++/// The bytes of copies placed and alive, of the heaps that hold them (with
++/// the one placed in now), and of the heaps being made now outside the mutex.
+ #[derive(Default)]
+ struct Counts {
+     live: AtomicU64,
+     kept: AtomicU64,
++    reserved: AtomicU64,
+ }
+ 
+ static COUNTS: Counts = Counts {
+     live: AtomicU64::new(0),
+     kept: AtomicU64::new(0),
++    reserved: AtomicU64::new(0),
+ };
+ 
++/// Accounts for a heap being made outside the slab mutex, including unwinding.
++struct Reservation(&'static Counts);
++
++impl Drop for Reservation {
++    fn drop(&mut self) {
++        self.0.reserved.fetch_sub(HEAP, Relaxed);
++    }
++}
++
+ /// A heap's share of `Counts::kept`, given back when the last copy in it
+ /// and the heap's turn as the one placed in are over.
+ struct Book {
+@@ -114,61 +134,110 @@ struct Slabs<H> {
+     now: Option<Now<H>>,
+ }
+ 
+-/// What a placement gave: the heap, the offset and the place to keep with
+-/// the copy (`None`: commit it on its own), and the heap placed in before,
+-/// if it was let go, to drop once the lock is let go: it may be the last
+-/// reference to the heap, and its release waits in the driver.
+-struct Placing<H> {
+-    placed: Option<(H, u64, Placed)>,
+-    gone: Option<H>,
+-}
+-
+ impl<H: Clone> Slabs<H> {
+-    /// A heap and an offset in it, never placed before, for a buffer of
+-    /// `size` bytes, made by `make` if the last does not hold it; no
+-    /// placement for a copy to commit on its own.
+-    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Placing<H> {
+-        let mut out = Placing { placed: None, gone: None };
+-        if size == 0 || size > LARGEST {
+-            return out;
+-        }
+-        let bytes = size.next_multiple_of(ALIGN);
++    /// Tries to place `bytes` (already aligned to [`ALIGN`]) in the current
++    /// heap without making a new one.
++    fn try_fit(&mut self, bytes: u64) -> Option<(H, u64, Placed)> {
+         let counts = self.counts;
+-        if let Some(n) = self.now.as_mut()
+-            && let Some((at, end)) = fit(n.next, bytes)
+-        {
+-            n.next = end;
+-            counts.live.fetch_add(bytes, Relaxed);
+-            let placed = Placed {
+-                book: n.book.clone(),
+-                bytes,
+-            };
+-            out.placed = Some((n.heap.clone(), at, placed));
+-            return out;
+-        }
+-        // The last heap is let go here: the copies in it hold it. Its book
+-        // goes now (an atomic); the heap after the lock.
+-        out.gone = self.now.take().map(|n| n.heap);
+-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+-            return out;
+-        }
+-        let Some(heap) = make() else { return out };
+-        let Some((at, end)) = fit(0, bytes) else { return out };
+-        counts.kept.fetch_add(HEAP, Relaxed);
+-        let book = Arc::new(Book { counts });
++        let n = self.now.as_mut()?;
++        let (at, end) = fit(n.next, bytes)?;
++        n.next = end;
+         counts.live.fetch_add(bytes, Relaxed);
+         let placed = Placed {
+-            book: book.clone(),
++            book: n.book.clone(),
+             bytes,
+         };
+-        self.now = Some(Now {
+-            heap: heap.clone(),
+-            next: end,
+-            book,
+-        });
+-        out.placed = Some((heap, at, placed));
+-        out
++        Some((n.heap.clone(), at, placed))
++    }
++}
++
++/// Places a copy of `size` bytes in `slabs`, releasing the mutex across `make`
++/// (`device.CreateHeap`) and across any retired/unused heap drop so concurrent
++/// recording threads are never stalled by a 16 MiB kernel heap creation.
++fn place_in_slabs<H: Clone>(
++    slabs: &Mutex<Slabs<H>>,
++    size: u64,
++    make: impl FnOnce() -> Option<H>,
++) -> Option<(H, u64, Placed)> {
++    if size == 0 || size > LARGEST {
++        return None;
++    }
++    let bytes = size.next_multiple_of(ALIGN);
++    // Retired heap objects always drop after the slab mutex is released.
++    // Both retirement sites below can fire in one call (a drained current heap
++    // before `make`, then another thread's installed heap after it), so they
++    // accumulate here rather than overwrite under the lock.
++    let mut retired: Vec<H> = Vec::new();
++    let (counts, reservation) = {
++        let mut s = slabs.lock().unwrap_or_else(|e| e.into_inner());
++        if let Some(hit) = s.try_fit(bytes) {
++            return Some(hit);
++        }
++        // A drained current heap cannot serve this copy and must stop pinning
++        // its budget before the pre-make check. Drop its Book under the lock
++        // so `kept` reflects the freed heap, but defer dropping the heap until
++        // after the mutex is released.
++        if s.now
++            .as_ref()
++            .is_some_and(|n| Arc::strong_count(&n.book) == 1)
++            && let Some(Now { heap, book, .. }) = s.now.take()
++        {
++            drop(book);
++            retired.push(heap);
++        }
++        let pressure = s
++            .counts
++            .kept
++            .load(Relaxed)
++            .saturating_add(s.counts.reserved.load(Relaxed));
++        if !may_grow(s.counts.live.load(Relaxed), pressure, bytes) {
++            drop(s);
++            drop(retired);
++            return None;
++        }
++        s.counts.reserved.fetch_add(HEAP, Relaxed);
++        (s.counts, Reservation(s.counts))
++    };
++    // `make` runs unlocked; `Reservation::drop` releases the reservation even on panic.
++    let heap = make();
++    let mut s = slabs.lock().unwrap_or_else(|e| e.into_inner());
++    drop(reservation);
++    if let Some(hit) = s.try_fit(bytes) {
++        drop(s);
++        drop(heap);
++        drop(retired);
++        return Some(hit);
++    }
++    if s.now
++        .as_ref()
++        .is_some_and(|n| Arc::strong_count(&n.book) == 1)
++        && let Some(Now { heap: drained, book, .. }) = s.now.take()
++    {
++        drop(book);
++        retired.push(drained);
++    }
++    if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
++        drop(s);
++        drop(heap);
++        drop(retired);
++        return None;
+     }
++    let Some(heap) = heap else {
++        drop(s);
++        drop(retired);
++        return None;
++    };
++    counts.kept.fetch_add(HEAP, Relaxed);
++    let replaced = s.now.replace(Now {
++        heap,
++        next: 0,
++        book: Arc::new(Book { counts }),
++    });
++    let result = s.try_fit(bytes);
++    drop(s);
++    drop(replaced);
++    drop(retired);
++    result
+ }
+ 
+ // The two heap types have different budgets and mapping requirements.
+@@ -177,6 +246,7 @@ impl<H: Clone> Slabs<H> {
+ static SHARED_COUNTS: Counts = Counts {
+     live: AtomicU64::new(0),
+     kept: AtomicU64::new(0),
++    reserved: AtomicU64::new(0),
+ };
+ static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &COUNTS, now: None });
+ static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs { counts: &SHARED_COUNTS, now: None });
+@@ -186,19 +256,11 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
+     place_in(size, false)
+ }
+ 
+-/// The same, in the slab pool for `shared` buffers. The heap a placement let
+-/// go is released here, after the pool's lock, not under it.
++/// The same, in the slab pool for `shared` buffers. Both `CreateHeap` and any
++/// retired/replaced heap release run outside the pool mutex.
+ fn place_in(size: u64, shared: bool) -> Option<(ID3D12Heap, u64, Placed)> {
+-    let p = {
+-        let mut slabs = if shared {
+-            SHARED.lock().unwrap_or_else(|e| e.into_inner())
+-        } else {
+-            SLABS.lock().unwrap_or_else(|e| e.into_inner())
+-        };
+-        slabs.place(size, || make(shared))
+-    };
+-    drop(p.gone);
+-    p.placed
++    let slabs = if shared { &SHARED } else { &SLABS };
++    place_in_slabs(slabs, size, || make(shared))
+ }
+ 
+ /// Adapted from larpcity/larp#5400. Retain the heap on the resource
+@@ -271,6 +333,9 @@ fn make(shared: bool) -> Option<ID3D12Heap> {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use std::sync::Weak;
++    use std::sync::atomic::AtomicUsize;
++    use std::thread;
+ 
+     fn counts() -> &'static Counts {
+         Box::leak(Box::default())
+@@ -313,77 +378,38 @@ mod tests {
+     #[test]
+     fn copies_and_heaps_are_counted_until_let_go() {
+         let c = counts();
+-        let mut slabs = Slabs::<u32> {
++        let slabs = Mutex::new(Slabs::<u32> {
+             counts: c,
+             now: None,
+-        };
+-        let a = slabs.place(1, || Some(1)).placed.unwrap();
+-        let b = slabs.place(ALIGN + 1, || unreachable!()).placed.unwrap();
++        });
++        let a = place_in_slabs(&slabs, 1, || Some(1)).unwrap();
++        let b = place_in_slabs(&slabs, ALIGN + 1, || unreachable!()).unwrap();
+         assert_eq!((a.0, a.1, b.0, b.1), (1, 0, 1, ALIGN));
+         assert_eq!(
+             (c.live.load(Relaxed), c.kept.load(Relaxed)),
+             (3 * ALIGN, HEAP)
+         );
+-        assert!(slabs.place(LARGEST + 1, || unreachable!()).placed.is_none());
++        assert!(place_in_slabs(&slabs, LARGEST + 1, || unreachable!()).is_none());
+         drop((a, b));
+         assert_eq!(c.live.load(Relaxed), 0);
+         // The heap placed in now is still kept.
+         assert_eq!(c.kept.load(Relaxed), HEAP);
+-        slabs.now = None;
++        slabs.lock().unwrap().now = None;
+         assert_eq!(c.kept.load(Relaxed), 0);
+     }
+ 
+-    /// The heap let go for a new one comes back to the caller (to be
+-    /// dropped after the lock), also when no new heap may be made; its
+-    /// share of the heaps kept goes at once.
+-    #[test]
+-    fn the_heap_let_go_is_handed_back() {
+-        let c = counts();
+-        let mut slabs = Slabs::<u32> {
+-            counts: c,
+-            now: None,
+-        };
+-        let first = slabs.place(LARGEST, || Some(1));
+-        assert!(first.gone.is_none());
+-        let (_, _, keep) = first.placed.unwrap();
+-        // Fill heap 1, then one more: heap 2 is made and heap 1 handed back.
+-        let mut alive = vec![keep];
+-        while slabs.now.as_ref().is_some_and(|n| fit(n.next, LARGEST).is_some()) {
+-            alive.push(slabs.place(LARGEST, || unreachable!()).placed.unwrap().2);
+-        }
+-        let second = slabs.place(LARGEST, || Some(2));
+-        assert_eq!(second.gone, Some(1));
+-        assert_eq!(second.placed.as_ref().map(|p| (p.0, p.1)), Some((2, 0)));
+-        drop(alive);
+-        drop(second);
+-        // No new heap may be made (nothing alive, the bound reached): the
+-        // heap let go still comes back.
+-        c.kept.store(4 * HEAP + SLACK, Relaxed);
+-        while slabs.now.as_ref().is_some_and(|n| fit(n.next, LARGEST).is_some()) {
+-            drop(slabs.place(LARGEST, || unreachable!()));
+-        }
+-        let refused = slabs.place(LARGEST, || unreachable!());
+-        assert!(refused.placed.is_none());
+-        assert_eq!(refused.gone, Some(2));
+-    }
+-
+-    /// Places 200,000 copies of 64 KiB, the `n`th let go `life(n)` copies
+-    /// later (never for `None`), and checks after each that the heaps kept
+-    /// stay within twice the most copies alive so far, the slack and the
+-    /// heap being filled. Returns the copies placed, those left to commit,
+-    /// and the bytes of copies alive and of heaps kept at the end.
+     fn churn(life: impl Fn(u32) -> Option<u32>) -> (u32, u32, u64, u64) {
+         let c = counts();
+-        let mut slabs = Slabs::<u32> {
++        let slabs = Mutex::new(Slabs::<u32> {
+             counts: c,
+             now: None,
+-        };
++        });
+         let mut alive: std::collections::BTreeMap<u32, Vec<Placed>> = Default::default();
+         let mut forever = Vec::new();
+         let (mut placed, mut committed, mut most) = (0, 0, 0);
+         for n in 0..200_000u32 {
+             alive.remove(&n);
+-            match slabs.place(ALIGN, || Some(n)).placed {
++            match place_in_slabs(&slabs, ALIGN, || Some(n)) {
+                 Some((_, _, p)) => {
+                     placed += 1;
+                     match life(n) {
+@@ -408,26 +434,19 @@ mod tests {
+         )
+     }
+ 
+-    /// Copies let go after a few hundred others, as a frame's are: all are
+-    /// placed.
+     #[test]
+     fn short_lived_copies_are_all_placed() {
+         let (placed, committed, _, kept) = churn(|n| Some(200 + n % 300));
+         assert_eq!((placed, committed), (200_000, 0));
+-        // The copies of about two heaps alive at the end.
+         assert!(kept <= 3 * HEAP, "kept {kept}");
+     }
+ 
+-    /// Lifetimes from one copy to about 100,000, spread: the heaps kept stay
+-    /// within the bound, and every copy is placed or committed.
+     #[test]
+     fn staggered_lifetimes_stay_within_the_bound() {
+         let (placed, committed, _, _) = churn(|n| Some(n.wrapping_mul(2_654_435_761) % 100_000));
+         assert_eq!(placed + committed, 200_000);
+     }
+ 
+-    /// One copy in seven kept for good pins every heap: past the bound the
+-    /// rest are committed on their own, and the heaps kept stay within it.
+     #[test]
+     fn copies_kept_for_good_fall_back_to_their_own_buffers() {
+         let (placed, committed, _, _) = churn(|n| (n % 7 != 0).then_some(300));
+@@ -436,4 +455,373 @@ mod tests {
+             "placed {placed} committed {committed}"
+         );
+     }
++
++    #[test]
++    fn slabs_mutex_is_released_across_heap_creation() {
++        let c = counts();
++        let slabs = Mutex::new(Slabs::<u32> {
++            counts: c,
++            now: None,
++        });
++        let placed = place_in_slabs(&slabs, ALIGN, || {
++            assert!(
++                slabs.try_lock().is_ok(),
++                "SLABS mutex must not be held during CreateHeap"
++            );
++            Some(42)
++        })
++        .unwrap();
++        assert_eq!((placed.0, placed.1), (42, 0));
++        assert_eq!(c.live.load(Relaxed), ALIGN);
++        assert_eq!(c.kept.load(Relaxed), HEAP);
++        drop(placed);
++        slabs.lock().unwrap().now = None;
++        assert_eq!(c.live.load(Relaxed), 0);
++        assert_eq!(c.kept.load(Relaxed), 0);
++    }
++
++    #[test]
++    fn failed_creation_can_still_use_a_concurrent_placement() {
++        let c = counts();
++        let slabs = Mutex::new(Slabs {
++            counts: c,
++            now: None,
++        });
++        let second = place_in_slabs(&slabs, ALIGN, || {
++            let first = place_in_slabs(&slabs, ALIGN, || Some(7)).expect("other heap");
++            assert_eq!((first.0, first.1), (7, 0));
++            None
++        })
++        .expect("reuse the installed heap");
++        assert_eq!((second.0, second.1), (7, ALIGN));
++        assert_eq!(c.kept.load(Relaxed), HEAP);
++        assert_eq!(c.live.load(Relaxed), ALIGN);
++    }
++
++    #[test]
++    fn concurrent_heap_creation_reuses_winner_without_double_counting_kept() {
++        let c = counts();
++        let slabs = Mutex::new(Slabs::<u32> {
++            counts: c,
++            now: None,
++        });
++        let mut winner_placed = None;
++        let loser_placed = place_in_slabs(&slabs, ALIGN, || {
++            winner_placed = place_in_slabs(&slabs, ALIGN, || Some(100));
++            Some(200)
++        })
++        .unwrap();
++        let winner_placed = winner_placed.unwrap();
++        assert_eq!((winner_placed.0, winner_placed.1), (100, 0));
++        assert_eq!((loser_placed.0, loser_placed.1), (100, ALIGN));
++        assert_eq!(c.live.load(Relaxed), 2 * ALIGN);
++        assert_eq!(c.kept.load(Relaxed), HEAP);
++    }
++
++    #[derive(Clone)]
++    struct DropProbe {
++        id: usize,
++        drops: Arc<Mutex<Vec<usize>>>,
++        slabs: Weak<Mutex<Slabs<DropProbe>>>,
++    }
++
++    impl Drop for DropProbe {
++        fn drop(&mut self) {
++            if let Some(slabs) = self.slabs.upgrade() {
++                assert!(
++                    slabs.try_lock().is_ok(),
++                    "a retired heap must be dropped after releasing the SLABS mutex"
++                );
++            }
++            let mut drops = self.drops.lock().unwrap_or_else(|e| e.into_inner());
++            if drops.len() <= self.id {
++                drops.resize(self.id + 1, 0);
++            }
++            drops[self.id] += 1;
++        }
++    }
++
++    #[test]
++    fn retired_heap_is_dropped_after_slabs_mutex_is_released() {
++        let c = counts();
++        let drops = Arc::new(Mutex::new(Vec::new()));
++        let slabs = Arc::new(Mutex::new(Slabs::<DropProbe> {
++            counts: c,
++            now: None,
++        }));
++
++        let first = place_in_slabs(&slabs, LARGEST, || {
++            Some(DropProbe {
++                id: 0,
++                drops: Arc::clone(&drops),
++                slabs: Arc::downgrade(&slabs),
++            })
++        })
++        .unwrap();
++        drop(first);
++        slabs.lock().unwrap().now.as_mut().unwrap().next = HEAP;
++        let before = drops.lock().unwrap()[0];
++
++        let next = place_in_slabs(&slabs, LARGEST, || {
++            Some(DropProbe {
++                id: 1,
++                drops: Arc::clone(&drops),
++                slabs: Arc::downgrade(&slabs),
++            })
++        })
++        .unwrap();
++        assert_eq!(drops.lock().unwrap()[0], before + 1);
++        assert_eq!(c.kept.load(Relaxed), HEAP);
++
++        drop(next);
++        let old = slabs.lock().unwrap().now.take();
++        drop(old);
++        assert_eq!(c.live.load(Relaxed), 0);
++        assert_eq!(c.kept.load(Relaxed), 0);
++    }
++
++    #[test]
++    fn replaced_and_unused_heaps_are_dropped_after_slabs_mutex_is_released() {
++        let c = counts();
++        let drops = Arc::new(Mutex::new(Vec::new()));
++        let slabs = Arc::new(Mutex::new(Slabs::<DropProbe> {
++            counts: c,
++            now: None,
++        }));
++        let next = AtomicUsize::new(0);
++        let probe = || DropProbe {
++            id: next.fetch_add(1, Relaxed),
++            drops: Arc::clone(&drops),
++            slabs: Arc::downgrade(&slabs),
++        };
++
++        let first = place_in_slabs(&slabs, LARGEST, || Some(probe())).unwrap();
++        slabs.lock().unwrap().now.as_mut().unwrap().next = HEAP;
++
++        let second = place_in_slabs(&slabs, LARGEST, || Some(probe())).unwrap();
++        assert_eq!(drops.lock().unwrap()[0], 1);
++        assert_eq!(c.kept.load(Relaxed), 2 * HEAP);
++
++        slabs.lock().unwrap().now.as_mut().unwrap().next = HEAP;
++        let mut inner = None;
++        let third = place_in_slabs(&slabs, LARGEST, || {
++            inner = Some(place_in_slabs(&slabs, ALIGN, || Some(probe())).unwrap());
++            Some(probe())
++        })
++        .unwrap();
++        {
++            let d = drops.lock().unwrap();
++            assert_eq!(d[1], 1);
++            assert_eq!(d[2], 0);
++            assert_eq!(d[3], 1);
++        }
++        assert_eq!(slabs.lock().unwrap().now.as_ref().unwrap().heap.id, 2);
++        assert_eq!(c.kept.load(Relaxed), 3 * HEAP);
++
++        drop((first, second, third, inner.unwrap()));
++        let old = slabs.lock().unwrap().now.take();
++        drop(old);
++        assert_eq!(c.live.load(Relaxed), 0);
++        assert_eq!(c.kept.load(Relaxed), 0);
++    }
++
++    #[test]
++    fn both_retirement_sites_drop_their_heaps_after_the_mutex_is_released() {
++        let c = counts();
++        let drops = Arc::new(Mutex::new(Vec::new()));
++        let slabs = Arc::new(Mutex::new(Slabs::<DropProbe> {
++            counts: c,
++            now: None,
++        }));
++        let probe = |id: usize| DropProbe {
++            id,
++            drops: Arc::clone(&drops),
++            slabs: Arc::downgrade(&slabs),
++        };
++
++        let first = place_in_slabs(&slabs, LARGEST, || Some(probe(0))).unwrap();
++        drop(first);
++        assert_eq!(drops.lock().unwrap()[0], 1);
++        slabs.lock().unwrap().now.as_mut().unwrap().next = HEAP;
++
++        let placed = place_in_slabs(&slabs, LARGEST, || {
++            let inner_copy = place_in_slabs(&slabs, ALIGN, || Some(probe(1))).unwrap();
++            drop(inner_copy);
++            slabs.lock().unwrap().now.as_mut().unwrap().next = HEAP;
++            Some(probe(2))
++        })
++        .unwrap();
++        {
++            let d = drops.lock().unwrap();
++            assert_eq!(d.len(), 2, "heaps #0 and #1 released, #2 installed: {d:?}");
++            assert_eq!(d[0], 2);
++            assert_eq!(d[1], 2);
++        }
++        assert_eq!(slabs.lock().unwrap().now.as_ref().unwrap().heap.id, 2);
++        assert_eq!(c.kept.load(Relaxed), HEAP);
++        assert_eq!(c.live.load(Relaxed), LARGEST);
++
++        drop(placed);
++        assert_eq!(drops.lock().unwrap()[2], 1);
++        let old = slabs.lock().unwrap().now.take();
++        drop(old);
++        assert_eq!(c.live.load(Relaxed), 0);
++        assert_eq!(c.kept.load(Relaxed), 0);
++        assert_eq!(drops.lock().unwrap()[2], 2);
++    }
++
++    #[test]
++    fn concurrent_misses_coalesce_on_one_heap_without_a_deadline() {
++        const THREADS: usize = 5;
++        let c = counts();
++        let slabs = Arc::new(Mutex::new(Slabs::<u32> {
++            counts: c,
++            now: None,
++        }));
++        let barrier = Arc::new(std::sync::Barrier::new(THREADS));
++        let mut handles = Vec::with_capacity(THREADS);
++
++        for id in 0..THREADS {
++            let slabs = Arc::clone(&slabs);
++            let barrier = Arc::clone(&barrier);
++            handles.push(thread::spawn(move || {
++                barrier.wait();
++                place_in_slabs(&slabs, ALIGN, || Some(id as u32 + 1))
++            }));
++        }
++        let results: Vec<Option<(u32, u64, Placed)>> =
++            handles.into_iter().map(|h| h.join().unwrap()).collect();
++
++        let placed: Vec<(u32, u64)> = results
++            .iter()
++            .filter_map(|r| r.as_ref().map(|(heap, offset, _)| (*heap, *offset)))
++            .collect();
++        assert!(!placed.is_empty());
++        let winner = placed[0].0;
++        assert!(placed.iter().all(|(heap, _)| *heap == winner));
++        let mut offsets: Vec<u64> = placed.iter().map(|(_, offset)| *offset).collect();
++        offsets.sort_unstable();
++        offsets.dedup();
++        assert_eq!(offsets.len(), placed.len());
++        assert_eq!(c.kept.load(Relaxed), HEAP);
++        assert_eq!(c.reserved.load(Relaxed), 0);
++        assert_eq!(c.live.load(Relaxed), placed.len() as u64 * ALIGN);
++
++        drop(results);
++        let old = slabs.lock().unwrap().now.take();
++        drop(old);
++        assert_eq!(c.live.load(Relaxed), 0);
++        assert_eq!(c.kept.load(Relaxed), 0);
++    }
++
++    #[test]
++    fn concurrent_misses_near_the_budget_create_at_most_one_heap() {
++        const THREADS: usize = 5;
++        let c = counts();
++        c.kept.store(3 * HEAP, Relaxed);
++        let slabs = Arc::new(Mutex::new(Slabs::<u32> {
++            counts: c,
++            now: None,
++        }));
++        let creators = Arc::new(AtomicUsize::new(0));
++        let peak = Arc::new(AtomicUsize::new(0));
++        let barrier = Arc::new(std::sync::Barrier::new(THREADS));
++        let mut handles = Vec::with_capacity(THREADS);
++
++        for id in 0..THREADS {
++            let slabs = Arc::clone(&slabs);
++            let creators = Arc::clone(&creators);
++            let peak = Arc::clone(&peak);
++            let barrier = Arc::clone(&barrier);
++            handles.push(thread::spawn(move || {
++                barrier.wait();
++                place_in_slabs(&slabs, ALIGN, || {
++                    creators.fetch_add(1, Relaxed);
++                    let in_flight = (c.kept.load(Relaxed) + c.reserved.load(Relaxed)) as usize;
++                    peak.fetch_max(in_flight, Relaxed);
++                    Some(id as u32 + 1)
++                })
++            }));
++        }
++        let results: Vec<Option<(u32, u64, Placed)>> =
++            handles.into_iter().map(|h| h.join().unwrap()).collect();
++
++        assert!(creators.load(Relaxed) <= 1, "creators {}", creators.load(Relaxed));
++        assert!(peak.load(Relaxed) <= 4 * HEAP as usize, "peak {}", peak.load(Relaxed));
++        let placed = results.iter().filter(|r| r.is_some()).count();
++        assert!(placed >= 1);
++        assert_eq!(c.reserved.load(Relaxed), 0);
++        assert_eq!(c.kept.load(Relaxed), 4 * HEAP);
++        assert_eq!(c.live.load(Relaxed), placed as u64 * ALIGN);
++
++        drop(results);
++        let old = slabs.lock().unwrap().now.take();
++        drop(old);
++    }
++
++    #[test]
++    fn a_drained_full_current_heap_is_retired_before_the_budget_check() {
++        let c = counts();
++        let slabs = Mutex::new(Slabs::<u32> {
++            counts: c,
++            now: None,
++        });
++        let mut pinned = Vec::new();
++
++        for heap_id in 0..4 {
++            let mut copies = Vec::with_capacity((HEAP / ALIGN) as usize);
++            for _ in 0..(HEAP / ALIGN) {
++                let (heap, _, placed) =
++                    place_in_slabs(&slabs, ALIGN, || Some(heap_id)).expect("each heap fits");
++                assert_eq!(heap, heap_id);
++                copies.push(placed);
++            }
++            if heap_id < 3 {
++                pinned.push(copies.pop().expect("keep one copy in each older heap"));
++            }
++            drop(copies);
++        }
++
++        {
++            let s = slabs.lock().unwrap();
++            let now = s.now.as_ref().expect("the fourth heap remains current");
++            assert_eq!(now.next, HEAP);
++            assert_eq!(Arc::strong_count(&now.book), 1);
++        }
++        assert_eq!(c.live.load(Relaxed), 3 * ALIGN);
++        assert_eq!(c.kept.load(Relaxed), 4 * HEAP);
++        assert_eq!(c.reserved.load(Relaxed), 0);
++
++        let placed = place_in_slabs(&slabs, ALIGN, || Some(4))
++            .expect("retiring the drained current heap frees one heap of budget");
++        assert_eq!((placed.0, placed.1), (4, 0));
++        assert_eq!(c.live.load(Relaxed), 4 * ALIGN);
++        assert_eq!(c.kept.load(Relaxed), 4 * HEAP);
++        assert_eq!(c.reserved.load(Relaxed), 0);
++
++        drop(placed);
++        drop(pinned);
++        let now = slabs.lock().unwrap().now.take();
++        drop(now);
++        assert_eq!(c.live.load(Relaxed), 0);
++        assert_eq!(c.kept.load(Relaxed), 0);
++    }
++
++    #[test]
++    fn a_panicking_heap_factory_releases_its_reservation() {
++        let c = counts();
++        let slabs = Mutex::new(Slabs::<u32> {
++            counts: c,
++            now: None,
++        });
++        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
++            let _ = place_in_slabs(&slabs, ALIGN, || -> Option<u32> {
++                panic!("simulated heap creation panic");
++            });
++        }));
++        assert!(result.is_err());
++        assert_eq!(c.reserved.load(Relaxed), 0);
++        assert_eq!(c.kept.load(Relaxed), 0);
++        assert_eq!(c.live.load(Relaxed), 0);
++    }
+ }
+diff --git a/crates/larp-gpu/src/passrec.rs b/crates/larp-gpu/src/passrec.rs
+index 497a8576..d1888c5e 100644
+--- a/crates/larp-gpu/src/passrec.rs
++++ b/crates/larp-gpu/src/passrec.rs
+@@ -897,6 +897,13 @@ fn texture(
+     copy.pitch = fp.Footprint.RowPitch;
+     copy.rows = rows * depth;
+     let len = u64::from(copy.pitch) * u64::from(copy.rows);
++    // Where the title's use that is recorded has it in a layout a copy
++    // does not read, there and back around the copy. Under opt-in
++    // `LARP_KEEP_SRV_LAYOUT=1`, refuse the copy if subresource 0's layout
++    // is not known from this list.
++    let Some(moved) = crate::barriers::read_first_in_list(list, tex, state, depth_stencil) else {
++        return refuse(copy, "layout unknown under LARP_KEEP_SRV_LAYOUT", at::KIND);
++    };
+     let tail = copy.tail(exec);
+     let header = copy.header();
+     let got = with_alloc(|a| {
+@@ -938,9 +945,6 @@ fn texture(
+         back: depth,
+     };
+     let l = &list.list;
+-    // Where the title's use that is recorded has it in a layout a copy
+-    // does not read, there and back around the copy.
+-    let moved = crate::barriers::read_first(&tex.texture, state, depth_stencil);
+     // SAFETY: an open list; live resources; the destination range is the
+     // copy's own (`alloc`), the box inside the subresource.
+     unsafe {
+diff --git a/crates/larp-gpu/src/pipeline/manifest.rs b/crates/larp-gpu/src/pipeline/manifest.rs
+index d1b2f51b..33831402 100644
+--- a/crates/larp-gpu/src/pipeline/manifest.rs
++++ b/crates/larp-gpu/src/pipeline/manifest.rs
+@@ -59,6 +59,7 @@ const RUNTIME_ONLY: &[&str] = &[
+     // Profile storage is independent of pipeline descriptions. The actual
+     // post-processing settings are hashed separately in identity_now.
+     "LARP_DATA_DIR",
++    "LARP_KEEP_SRV_LAYOUT",
+     "LARP_UPLOAD_ARENA_SHARED",
+     "LARP_UPLOAD_ARENA_AHEAD",
+     "LARP_HEAP_GROW_ONE",
+diff --git a/crates/larp-gpu/src/slotfree.rs b/crates/larp-gpu/src/slotfree.rs
+index c9251c82..a9d4096d 100644
+--- a/crates/larp-gpu/src/slotfree.rs
++++ b/crates/larp-gpu/src/slotfree.rs
+@@ -39,8 +39,11 @@
+ //! The same wait keeps the host slot: a slot freed while it showed a texture
+ //! of `crate::texevents`' registry keeps showing it while the slot waits here
+ //! (`crate::texevents::freed_held`), for the lists above, which may run up to
+-//! the push. Just before the push [`send`] ends that hold, and the host slot
+-//! is made from its record, null (`crate::texevents::slot_returning`): after
++//! the push, and a slot freed while it held a buffer view keeps that view and
++//! its stride (`crate::descriptor::view_slot_freeing`). Just before the push
++//! [`send`] ends those holds: any slot still keeping a host resource is made
++//! from its record, null, and a buffer view slot is queued for the next pass
++//! (`crate::texevents::slot_returning`, `crate::descriptor::view_slot_returning`). After
+ //! the push the pool may give the slot to a view on any thread at once, and
+ //! that view's making must find the hold over. So no record is ever written
+ //! in a slot whose hold stands, and one clock, this module's, ends both.
+@@ -147,8 +150,9 @@ const EARLY: usize = 2;
+ const WAITED_FRAMES: usize = 3;
+ /// Host slots made null while their slot waits here: of texture and other
+ /// views (must be 0: `crate::texevents::freed_held` keeps a registry
+-/// texture's), of buffer views (the draws' pass over the buffer views picked
+-/// by index, `crate::draw`, looks at a freed one again and makes it null).
++/// texture's), of buffer views (must be 0 but for the pass that lets go of
++/// a replaced alias pool's memory: the host heap keeps a freed buffer
++/// view's slot and stride until the push, `HostHeap::buffer_slot_freeing`).
+ #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
+ const NULLED_WAITING: usize = 4;
+ const COUNTS: usize = 6;
+@@ -172,6 +176,13 @@ pub fn placed(push: usize) {
+     PUSH.store(push, Relaxed);
+ }
+ 
++/// Whether frees are held back from the title's pool: the detour is
++/// placed. Until then no free is held, and no host slot is kept for one
++/// (`crate::descriptor::view_slot_freeing`).
++pub(crate) fn active() -> bool {
++    PUSH.load(Relaxed) != 0
++}
++
+ /// The title freed the view slot at `slot` (its record's address), and the
+ /// layer has been told: the record reads as no view from here on, and the
+ /// slot goes back to the title's pool when no list in flight can name it
+@@ -337,7 +348,7 @@ pub(crate) fn line(frames: f64) {
+                 "freed view slots per frame: {:.1} held back from the title's pool, {:.1} given back (after {:.1} frames \
+                  on average), {:.2} given back early for the limit of {LIMIT} waiting (expected 0); host slots made \
+                  null while their slot was held back: of texture and other views {:.2} (expected 0), of buffer views \
+-                 {:.2}; now {waiting} wait, the most since the start {}",
++                 {:.2} (expected 0 but after a replaced alias pool); now {waiting} wait, the most since the start {}",
+                 c[DEFERRED] / frames,
+                 c[PUSHED] / frames,
+                 if c[PUSHED] > 0.0 { c[WAITED_FRAMES] / c[PUSHED] } else { 0.0 },
+diff --git a/crates/larp-gpu/src/texture.rs b/crates/larp-gpu/src/texture.rs
+index ca452e43..76adb74b 100644
+--- a/crates/larp-gpu/src/texture.rs
++++ b/crates/larp-gpu/src/texture.rs
+@@ -284,6 +284,26 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
+             }
+         }
+     };
++    let keep_srv = crate::barriers::keep_srv_layout();
++    let source_copy = crate::resource::host_side(source).map(|(copy, _)| copy);
++    // Fast path: when `placed` was already copied in this list and `source`
++    // has not been written since, return without taking the `entries` lock or
++    // building brackets.
++    if !list.needs_alias_copy(placed as usize, source_copy.as_ref()) {
++        return true;
++    }
++    // Bracket `source` to `LAYOUT_COPY_SOURCE` around the read when
++    // `LARP_KEEP_SRV_LAYOUT=1` preserves `LAYOUT_SHADER_RESOURCE`. Check this
++    // before mutating `first_use` / `uses` so a skipped copy is never treated
++    // as up to date by later draws in the same list.
++    let (to_copy, back_from_copy, source_is_dsr) = if let Some(copy) = &source_copy {
++        match crate::barriers::bracket_in_list(list, copy, crate::barriers::ACCESS_COPY_SOURCE) {
++            Some(triple) => triple,
++            None => return false,
++        }
++    } else {
++        (Vec::new(), Vec::new(), false)
++    };
+     let first = list.first_use(placed as usize);
+     // Copied at the list's first use of the view and again after a write
+     // of the source in the list (its last use is then another than this
+@@ -291,7 +311,16 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
+     // a layout shaders read it in, which holds a copy's read
+     // (`crate::barriers`); the view's own texture is one the title does
+     // not track, in the common layout, which holds the copy's write.
+-    let written = crate::resource::host_side(source).is_some_and(|(copy, _)| list.uses(source, &copy, COPY_SOURCE));
++    let written = source_copy.as_ref().is_some_and(|copy| {
++        const DEPTH_READ: u32 = 0x20;
++        const SHADER_READ: u32 = 0x40 | 0x80;
++        let state = if keep_srv && copy.rest().is_none() {
++            if source_is_dsr { DEPTH_READ } else { SHADER_READ }
++        } else {
++            COPY_SOURCE
++        };
++        list.uses(source, copy, state)
++    });
+     if !first && !written {
+         return true;
+     }
+@@ -302,9 +331,13 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
+             crate::formatviews::add(crate::formatviews::N::Copies, 1);
+             #[cfg(feature = "diagnostics")]
+             list.note_op(|| format!("direct alias copy of {source:?} into {placed:?}"));
+-            // SAFETY: an open list and live compatible resources (`from` is in
+-            // GENERIC_READ / COPY_SOURCE, `to` is in COMMON / COPY_DEST).
+-            unsafe { list.list.CopyResource(to, from) };
++            // SAFETY: an open list and live compatible resources (`from` is
++            // bracketed to COPY_SOURCE when needed, `to` is in COMMON / COPY_DEST).
++            unsafe {
++                crate::barriers::record_textures(&list.list, &to_copy);
++                list.list.CopyResource(to, from);
++                crate::barriers::record_textures(&list.list, &back_from_copy);
++            }
+             return true;
+         }
+         AliasPlan::Through(through) => {
+@@ -372,12 +405,14 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
+     // SAFETY: an open list and live resources; the buffer is as big as
+     // the footprints and rests in the common state between copies.
+     unsafe {
++        crate::barriers::record_textures(&list.list, &to_copy);
+         list.list
+             .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
+         for (index, (of_written, _)) in through.parts.iter().enumerate() {
+             list.list
+                 .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
+         }
++        crate::barriers::record_textures(&list.list, &back_from_copy);
+         list.list
+             .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
+         for (index, (_, of_read)) in through.parts.iter().enumerate() {

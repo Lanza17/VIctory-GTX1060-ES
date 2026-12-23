@@ -1,0 +1,17 @@
+{
+  "files.eol": "\n",
+  "files.trimTrailingWhitespace": true,
+  "editor.formatOnSave": false,
+  "terminal.integrated.defaultProfile.windows": "PowerShell",
+  "rust-analyzer.check.command": "check",
+  "rust-analyzer.cargo.buildScripts.enable": true,
+  "search.exclude": {
+    "**/target/**": true,
+    "**/swarm/logs/**": true,
+    "**/wt/**": true
+  },
+  "files.watcherExclude": {
+    "**/target/**": true,
+    "**/wt/**": true
+  }
+}

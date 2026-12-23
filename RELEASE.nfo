@@ -1,0 +1,125 @@
+================================================================================
+   __     _____      _                          ____  ____  ____  
+   \ \   / /_ _| ___| |_ ___  _ __ _   _       |  _ \|___ \|  _ \ 
+    \ \ / / | | / __| __/ _ \| '__| | | |_____ | |_) | __) | |_) |
+     \ V /  | || (__| || (_) | |  | |_| |_____||  _ < / __/|  _ < 
+      \_/  |___|\___|\__\___/|_|   \__, |      |_| \_\_____|_| \_\
+                                   |___/                          
+   VIctory-GTX1060-ES :: Vanguard v3.5 Dual-Silicon R2R Release
+   Pascal GP106 (6 GB) + Turing TU116 (4 GB) | Open-Source GPL-3.0
+================================================================================
+
+  RELEASE.......: VIctory-GTX1060-ES v3.5 Dual-Silicon R2R
+  BRANCH........: feat/r2r-swarm-turing-4gb (base: main @ 797cf06, intact)
+  UPSTREAM BASE.: CheatoOfficial/pascalvodka v0.8.1 (commit 38f857fd)
+  RELEASE DATE..: 2026-12-23
+  LICENSE.......: GPL-3.0-or-later (text-only source & patches, 0 game assets)
+  MANIFEST......: SHA256SUMS (verify before apply/run)
+  SECURITY......: SECURITY.md (offline single-player, 0 PII, -WhatIf policy)
+
+--------------------------------------------------------------------------------
+  [01] HARDWARE GROUND TRUTH (MEASURED PROFILES)
+--------------------------------------------------------------------------------
+  * TARGET A — TURING TU116 4 GB (ACTIVE TESTBENCH GPU [MEASURED])
+    - GPU........: NVIDIA GeForce GTX 1650 SUPER (VEN_10DE&DEV_2187, TU116)
+    - VRAM / L2..: 4,096 MiB GDDR6 | 1,024 KiB L2 | BAR1 256 MiB (ReBAR OFF)
+    - DRIVER.....: NVIDIA 560.94 | PCIe 3.0 x16
+    - FEATURES...: Native HW Mesh Shaders, SV_Barycentrics, FP16 2x, HW VRS
+    - RUNTIME....: Native executable ONLY (NO meshemu d3d12.dll proxy)
+    - VRAM CAP...: --card-budget 3350 (Flat) | <= 3350 / test 2560-3350 (VR)
+    - GUARDS.....: LARP_TEXTURE_DETAIL=2, LARP_KEPT_MIPS_MB=64,
+                   LARP_THIN_LARGEST_FIRST=1, LARP_KEEP_SRV_LAYOUT=0 (OFF)
+    - PRE-FLIGHT.: Non-destructive VRAM warning if Ollama / >900-1200 MiB busy
+
+  * TARGET B — PASCAL GP106 6 GB (VERIFIED LIVE BASELINE)
+    - GPU........: NVIDIA GeForce GTX 1060 6 GB (Pascal GP106)
+    - VRAM / L2..: 6,144 MiB GDDR5 | 1,536 KiB L2
+    - FEATURES...: meshemu d3d12.dll compute mesh shaders, FP32 (FFX_HALF=0)
+    - VRAM CAP...: --card-budget 4850-5050 | LARP_TEXTURE_DETAIL=1
+    - VERIFIED...: v3.1 live 2560x1080 (FSR 0.48 + MVFG 2x):
+                   27.5-28.2 FPS base (~56 FPS MVFG) indoor (1.4k draws)
+                   20.5 FPS base (~41 FPS MVFG) mid (3.6k draws)
+                   4,848 / 5,050 MiB VRAM | 0 drops | 0 crashes | 0 TDRs
+
+  * SHARED HOST TESTBENCH
+    - CPU / RAM..: Intel Core i5-8400 (6C/6T AVX2+FMA) | 27.9 GB RAM | NVMe SSD
+    - STREAMING..: LARP_KEEP_WORLD_BUDGETS=1, LARP_DSTORAGE_STAGING_MB=128,
+                   LARP_DSTORAGE_WORKERS=6 (3 NORMAL + 3 BELOW_NORMAL),
+                   LARP_INFLATE_CACHE_MB=1024, LARP_TEXEVENT_THREADS=2,
+                   LARP_STAGING_IDLE_MS=60000
+
+--------------------------------------------------------------------------------
+  [02] VANGUARD PATCH STACK (14/14 VERIFIED ON 38f857fd + pace.rs)
+--------------------------------------------------------------------------------
+  [01..06] Core Aura Pacing, Mouselook, Adaptive Shadows/GI, NVMe Streaming,
+           Fast-Load (<75s NVMe), Anti-Pop-In + larp #6659/#3700/#6555
+  [07..09] Experimentales: Corner Batch, 64 KiB Compare (#3392), Water (+30.5%)
+  [10]     v3.1: Sharded TexEvent Pool, 60s Staging Arenas, Opt-In Wait Spin,
+           Bounded Daylight Screen/Phone Emissive (1x..4x)
+  [11]     v3.2: Opt-In DCC/SRV Layout (LARP_KEEP_SRV_LAYOUT=0 default OFF),
+           Lock-Free Buffer View Slots (#6652), Off-Lock 16 MiB Slabs (#6433),
+           D3D12 Spec Guards (#6533/#4404), Sharded Draw/Dispatch Counters
+  [12]     v3.3: Ambient GI POINT_Z_BASE (+225 KiB VRAM), 256T groupshared
+           mean(), 16x8 gather(), Scalar 3x3 MVFG Prep (0 spill), Compile-Time
+           MVFG_HDR Split (opt-in), 6-Barrier History Copy Batch (cs_5_1)
+  [13]     v3.4: Universal orders_indirect + AliasCopyState/write_epoch (#6697)
+           + meshemu JOBS=1024 / SOURCES=8 / FastMap (dormant on native TU116)
+  [14]     v3.5: Targeted D3D12_BARRIER_TYPE_BUFFER (L2-friendly), Pooled Copy
+           Buffers, queue.rs coalesce_ready_runs, TLS dstorage Scratch (16 MiB
+           retain cap/slot <= 192 MiB system RAM across 6 workers, fallible)
+
+--------------------------------------------------------------------------------
+  [03] TURING 4 GB & R2R DELIVERABLES IN THIS RELEASE
+--------------------------------------------------------------------------------
+  + pascalvodka-aura/Jugar-GTX1650S-4GB-Turing.cmd
+      Native HW Mesh Shaders Flat launcher (no meshemu), Block A (4 GB VRAM
+      stability) separated from Block B (beautification/latency A/B knobs),
+      non-destructive Ollama/VRAM pre-flight guard.
+  + pascalvodka-aura/settings-turing-4gb.ini.txt
+      46/46 schema-verified [untested] keys: crisp shadows/lighting/materials
+      while trimming 4 GB VRAM-heavy swamp/water/volumetric/hair/tessellation.
+  + docs/TURING-4GB-VR-FIXES.md
+      Line-by-line audit & reproducible patch guide for VR Portable.ps1
+      (line 244 missing VR --card-budget, lines 189-193 vrs_mode=0 on TU116,
+      Ollama pre-flight, operator-gated ReBAR notes, Bin.sha256 re-index).
+  + docs/CODEX-MASTER-PROMPT-TURING-4GB.md
+      Zero-PII reproducible Master Prompt for Codex A/B beautification loops.
+  + SECURITY.md | CHANGELOG.md | RELEASE.nfo | SHA256SUMS
+  ~ pascalvodka-aura/VANGUARD-3.md | pascalvodka-aura/README.md
+
+--------------------------------------------------------------------------------
+  [04] DETERMINISTIC GATE SUMMARY
+--------------------------------------------------------------------------------
+  [PASS] Clean Worktree Apply : 14/14 patches + pace.rs on 38f857fd
+                                (37 files, +4658/-742; 1 benign EOF blank-line
+                                warning on patch 12; git diff --check clean;
+                                temp worktree removed)
+  [PASS] Python Bench Suite   : 5/5 tests OK via `python -B` (0 .pyc/__pycache__)
+  [PASS] Rollback-Total -WhatIf         : exit 0 (dry-run; main untouched)
+  [PASS] Bootstrap-SwarmAgents -WhatIf  : exit 0 (dry-run; -IncludeProfilers)
+  [PASS] Leak & PII Audit     : 0 __pycache__/.pyc, 0 personal paths/PII in all
+                                tracked/staged release files & patches 01..14
+  [PASS] Safety Boundaries    : main untouched, 0 git push, external saves &
+                                read-only portable Bin.sha256 untouched
+  [INFO] Live A/B & Cargo     : Live v3.5 TU116 4 GB A/B runs & full Rust
+                                `cargo test` remain operator-gated next steps
+                                (see docs/CODEX-MASTER-PROMPT-TURING-4GB.md)
+
+--------------------------------------------------------------------------------
+  [05] OPEN HONEST NOTES (NO SNAKE OIL)
+--------------------------------------------------------------------------------
+  * Host 0.8.1 parses `vrs_enabled = on` in settings.ini but discards shading
+    rate (`ignored_state`); HW VRS requires VR/native v0.9.30+ A/B testing.
+  * Isolated `nvlddmkm Event ID 153` (2026-12-22) is one recorded event, not a
+    closed single-factor root cause; validate VRAM stability separately from
+    beautification/latency knobs via `pascalvodka-aura/bench/ab.py`.
+  * Minor v3.6 backlog: `HostPipeline::corner_vertices` sentinel `0` re-checks
+    `OnceLock` on native TU116 `ExecuteIndirect` MESH `max==1` (harmless CPU).
+  * `LARP_KEEP_SRV_LAYOUT=0` (OFF) and `MVFG_HDR` (opt-in) stay guarded.
+  * BAR1 = 256 MiB is a CPU-visible PCIe window, not subtracted from 4096 MiB
+    GDDR6; ReBAR (`NvStrapsReBar`) remains strictly operator-gated.
+
+================================================================================
+  GREETZ: Marvisak, CheatoOfficial, larpcity/larp, skuza-oss, nogueiraaaabb,
+          VGLALALA/vodka-rdna, GabrieelDuart, and the open-source community.
+================================================================================

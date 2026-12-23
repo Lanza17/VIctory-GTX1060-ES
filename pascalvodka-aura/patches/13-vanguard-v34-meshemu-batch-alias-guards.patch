@@ -1,0 +1,748 @@
+diff --git a/crates/larp-gpu/src/barriers.rs b/crates/larp-gpu/src/barriers.rs
+index 634866e2..58229713 100644
+--- a/crates/larp-gpu/src/barriers.rs
++++ b/crates/larp-gpu/src/barriers.rs
+@@ -1141,6 +1141,7 @@ impl Read {
+         for g in &mut self.kept {
+             if !g.global_takes() {
+                 g.access = [ACCESS_COMMON, ACCESS_COMMON];
++                self.orders_indirect |= g.orders_indirect();
+                 self.any_access += 1;
+             }
+         }
+@@ -2252,6 +2253,25 @@ pub(crate) mod stats {
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn recomputes_orders_indirect_after_common_rewrite() {
++        let plain = Global {
++            sync: [SYNC_COPY, SYNC_COMPUTE_SHADING],
++            access: [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE],
++        };
++        let invalid = Global {
++            sync: [SYNC_ALL, SYNC_ALL],
++            access: [ACCESS_DEPTH_STENCIL_WRITE, ACCESS_SHADER_RESOURCE],
++        };
++        let mut r = Read::default();
++        r.take(plain);
++        r.take(invalid);
++        assert!(!r.orders_indirect);
++        r.host_access();
++        assert_eq!(r.any_access, 1);
++        assert!(r.orders_indirect);
++    }
++
+     #[test]
+     fn only_discard_or_undefined_layout_invalidates_twin_contents_at_a_barrier() {
+         let barrier = Texture {
+diff --git a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+index f77ebaff..936965dd 100644
+--- a/crates/larp-gpu/src/draw.rs
++++ b/crates/larp-gpu/src/draw.rs
+@@ -3271,19 +3271,12 @@ impl State {
+     /// to buffers (asked only while a batch is open).
+     fn corner_close_if_stores(&mut self) {
+         if self.corner.is_some()
+-            && crate::pipeline::host_pipeline(self.pipeline as This).is_none_or(Self::corner_stores)
++            && crate::pipeline::host_pipeline(self.pipeline as This).is_none_or(|p| p.corner_stores)
+         {
+             self.corner = None;
+         }
+     }
+ 
+-    fn corner_stores(p: &HostPipeline) -> bool {
+-        p.stages.iter().any(|stage| {
+-            let t = stage.translated();
+-            t.stores || t.stores_by_address
+-        })
+-    }
+-
+     /// Where the draw record of the mesh record at `offset` of the host
+     /// copy `args`, drawn as `vertices` vertices a group, is once converted
+     /// (`crate::meshemu::Batch`): the buffer, the offset, and whether the
+@@ -8643,7 +8636,7 @@ impl State {
+         }
+         let offset = args.offset(arguments);
+         // What may write arguments ends the open batch of corner records.
+-        if kind == DISPATCH || (self.corner.is_some() && Self::corner_stores(p)) {
++        if kind == DISPATCH || (self.corner.is_some() && p.corner_stores) {
+             self.corner = None;
+         }
+         // A mesh record whose pipeline the mesh shader patch draws as corners
+@@ -8652,7 +8645,7 @@ impl State {
+         // the mesh pipeline is bound, where the patch puts its corner
+         // pipeline: one step on the card, not three (ported from AMRIATO).
+         if kind == MESH && max == 1 && count.is_none() {
+-            let vertices = crate::meshemu::corner(&p.pso);
++            let vertices = p.corner_vertices();
+             if vertices != 0
+                 && let Some(draw) = corner_signature()
+             {
+@@ -8667,7 +8660,7 @@ impl State {
+                     // SAFETY: an open list with everything set; the scratch
+                     // buffer is the list's, the signature cached.
+                     unsafe { list.list.ExecuteIndirect(draw, 1, &scratch, at, None, 0) };
+-                    crate::meshemu::DRAWN.fetch_add(1, Ordering::Relaxed);
++                    crate::meshemu::record_drawn();
+                     inc_drawn();
+                     return true;
+                 }
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index cf2dd60d..e95f63cf 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -2627,6 +2627,24 @@ pub(crate) struct Repeat {
+     pub(crate) worked: bool,
+ }
+ 
++/// Source identity and write generation last copied into an alias view.
++#[derive(Default)]
++struct AliasCopyState {
++    source: usize,
++    write_epoch: u64,
++}
++
++impl AliasCopyState {
++    fn needs_refresh(&self, source: usize, write_epoch: u64) -> bool {
++        self.source != source || self.write_epoch != write_epoch
++    }
++
++    fn refreshed(&mut self, source: usize, write_epoch: u64) {
++        self.source = source;
++        self.write_epoch = write_epoch;
++    }
++}
++
+ /// What a list does with a title texture ([`HostList::named`]).
+ struct Named {
+     /// Held until the list is reset.
+@@ -2637,6 +2655,11 @@ struct Named {
+     /// together.
+     last: u32,
+     seen: u32,
++    /// Per-list content generation, advanced by command writes, write-layout
++    /// title barriers, and twin-back depth writes (`larpcity/larp#6697`).
++    write_epoch: u64,
++    /// Source and generation last copied into this view.
++    alias_copy: AliasCopyState,
+     /// A command of the list writes it, or a barrier of the title's in the
+     /// list takes it to a layout the title writes it in.
+     write: bool,
+@@ -2644,7 +2667,49 @@ struct Named {
+ 
+ impl Named {
+     fn of(copy: &std::sync::Arc<crate::resource::HostTexture>) -> Named {
+-        Named { _copy: copy.clone(), last: 0, seen: 0, write: false }
++        Named {
++            _copy: copy.clone(),
++            last: 0,
++            seen: 0,
++            write_epoch: 0,
++            alias_copy: AliasCopyState::default(),
++            write: false,
++        }
++    }
++}
++
++#[cfg(test)]
++mod alias_copy_state_tests {
++    use super::AliasCopyState;
++
++    #[test]
++    fn refreshes_after_source_write_even_if_a_read_intervenes() {
++        let mut alias = AliasCopyState::default();
++        assert!(alias.needs_refresh(1, 0));
++        alias.refreshed(1, 0);
++        assert!(!alias.needs_refresh(1, 0));
++
++        // The source write advances its generation; an intervening SRV read
++        // does not change that generation or make the alias current again.
++        assert!(alias.needs_refresh(1, 1));
++        assert!(alias.needs_refresh(1, 1));
++        alias.refreshed(1, 1);
++        assert!(!alias.needs_refresh(1, 1));
++        // A later write after the captured generation must trigger another copy.
++        assert!(alias.needs_refresh(1, 2));
++    }
++
++    #[test]
++    fn tracks_alias_source_identity_and_write_generation() {
++        let mut alias = AliasCopyState::default();
++        alias.refreshed(1, 4);
++        assert!(!alias.needs_refresh(1, 4));
++        assert!(alias.needs_refresh(1, 5));
++        assert!(alias.needs_refresh(2, 4));
++
++        // A second alias has independent refresh state for the same source.
++        let other_alias = AliasCopyState::default();
++        assert!(other_alias.needs_refresh(1, 4));
+     }
+ }
+ 
+@@ -12726,7 +12791,7 @@ impl HostList {
+         self.note_gpu_commands(|| !write);
+         let legal = legal_for(copy.flags(), wanted);
+         let copy_ptr = std::sync::Arc::as_ptr(copy) as usize;
+-        let cacheable = !cfg!(feature = "diagnostics") && copy.rest().is_none() && !crate::copyback::writes(legal);
++        let cacheable = !cfg!(feature = "diagnostics") && !write && copy.rest().is_none() && !crate::copyback::writes(legal);
+         let slot = used_lately_slot(copy_ptr);
+         if cacheable
+             && self.used_lately_copy[slot].load(Ordering::Relaxed) == copy_ptr
+@@ -12751,6 +12816,9 @@ impl HostList {
+             self.mark_dirty(DIRTY_NAMED);
+             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+             let n = named.entry(copy_ptr).or_insert_with(|| Named::of(copy));
++            if write {
++                n.write_epoch = n.write_epoch.wrapping_add(1);
++            }
+             let before = std::mem::replace(&mut n.last, class);
+             if before != class {
+                 n.seen = 0;
+@@ -12797,31 +12865,68 @@ impl HostList {
+         self.texture_writes.load(Ordering::Relaxed)
+     }
+ 
++    /// Returns whether this alias needs a refresh and the source write epoch
++    /// (`larpcity/larp#6697`). Capture before recording the copy and commit via
++    /// [`HostList::alias_refreshed`] only after the copy has been recorded.
++    #[cfg_attr(feature = "diagnostics", track_caller)]
++    pub(crate) fn alias_write_epoch(
++        &self,
++        alias: &std::sync::Arc<crate::resource::HostTexture>,
++        source: &std::sync::Arc<crate::resource::HostTexture>,
++    ) -> (bool, u64) {
++        self.mark_dirty(DIRTY_NAMED);
++        let alias_key = std::sync::Arc::as_ptr(alias) as usize;
++        let source_key = std::sync::Arc::as_ptr(source) as usize;
++        let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
++        let source_epoch = named.get(&source_key).map_or(0, |n| n.write_epoch);
++        let alias_named = named.entry(alias_key).or_insert_with(|| Named::of(alias));
++        (alias_named.alias_copy.needs_refresh(source_key, source_epoch), source_epoch)
++    }
++
++    pub(crate) fn alias_refreshed(
++        &self,
++        alias: &std::sync::Arc<crate::resource::HostTexture>,
++        source: &std::sync::Arc<crate::resource::HostTexture>,
++        source_epoch: u64,
++    ) {
++        self.mark_dirty(DIRTY_NAMED);
++        let alias_key = std::sync::Arc::as_ptr(alias) as usize;
++        let source_key = std::sync::Arc::as_ptr(source) as usize;
++        let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
++        let alias_named = named.entry(alias_key).or_insert_with(|| Named::of(alias));
++        alias_named.alias_copy.refreshed(source_key, source_epoch);
++    }
++
+     /// Read-only check for [`crate::texture::alias`]: whether `placed` has not
+-    /// been copied in this list yet or `source` was last used outside
+-    /// `TEXTURE_READ`, without mutating `first_use` or `uses` bookkeeping.
++    /// been copied in this list yet, `source` was last used outside
++    /// `TEXTURE_READ`, or `source`'s write generation advanced since `alias`
++    /// was last refreshed — without mutating `first_use` or `uses` bookkeeping.
+     pub(crate) fn needs_alias_copy(
+         &self,
+         placed: usize,
++        alias: Option<&std::sync::Arc<crate::resource::HostTexture>>,
+         source: Option<&std::sync::Arc<crate::resource::HostTexture>>,
+     ) -> bool {
+         if !self.deferred().textures.contains(&placed) {
+             return true;
+         }
+-        let Some(copy) = source else {
++        let Some(source_copy) = source else {
+             return false;
+         };
+-        let copy_ptr = std::sync::Arc::as_ptr(copy) as usize;
+-        let slot = used_lately_slot(copy_ptr);
+-        if !cfg!(feature = "diagnostics")
+-            && copy.rest().is_none()
+-            && self.used_lately_copy[slot].load(Ordering::Relaxed) == copy_ptr
+-            && use_class(self.used_lately_wanted[slot].load(Ordering::Relaxed)) == TEXTURE_READ
+-        {
+-            return false;
+-        }
++        let source_key = std::sync::Arc::as_ptr(source_copy) as usize;
+         let named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+-        named.get(&copy_ptr).is_none_or(|n| n.last != TEXTURE_READ)
++        let source_entry = named.get(&source_key);
++        if source_entry.is_none_or(|n| n.last != TEXTURE_READ) {
++            return true;
++        }
++        let Some(alias_copy) = alias else {
++            return true;
++        };
++        let source_epoch = source_entry.map_or(0, |n| n.write_epoch);
++        let alias_key = std::sync::Arc::as_ptr(alias_copy) as usize;
++        named
++            .get(&alias_key)
++            .is_none_or(|n| n.alias_copy.needs_refresh(source_key, source_epoch))
+     }
+ 
+     /// Per-subresource host layouts of `copy` established by this command list's
+@@ -12884,7 +12989,11 @@ impl HostList {
+         self.mark_dirty(DIRTY_NAMED | DIRTY_ENTRIES);
+         {
+             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+-            named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).write |= written;
++            let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
++            if written {
++                n.write_epoch = n.write_epoch.wrapping_add(1);
++            }
++            n.write |= written;
+         }
+         self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub, layout));
+     }
+@@ -13042,7 +13151,9 @@ impl HostList {
+         if !colour {
+             self.mark_dirty(DIRTY_NAMED);
+             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+-            named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
++            let n = named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth));
++            n.write_epoch = n.write_epoch.wrapping_add(1);
++            n.write = true;
+         }
+         crate::cardzones::own(self, "layer: depth textures and their twins");
+         self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
+diff --git a/crates/larp-gpu/src/meshemu.rs b/crates/larp-gpu/src/meshemu.rs
+index 1fcceaf4..85b43b2c 100644
+--- a/crates/larp-gpu/src/meshemu.rs
++++ b/crates/larp-gpu/src/meshemu.rs
+@@ -128,22 +128,45 @@ pub(crate) fn corner(pso: &ID3D12PipelineState) -> u32 {
+     }
+ }
+ 
+-/// Indirect mesh executions recorded as corner draws, and passes that
++/// Indirect mesh executions recorded as corner draws (sharded per thread to
++/// avoid cross-core cache-line bouncing on `LOCK XADD`), and passes that
+ /// converted their records, since the start.
+-pub(crate) static DRAWN: AtomicU64 = AtomicU64::new(0);
++#[repr(align(128))]
++struct DrawnShard(AtomicU64);
++
++const DRAWN_SHARDS: usize = 16;
++static DRAWN_SHARDED: [DrawnShard; DRAWN_SHARDS] = [const { DrawnShard(AtomicU64::new(0)) }; DRAWN_SHARDS];
++static NEXT_DRAWN_SHARD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
++thread_local! {
++    static DRAWN_SHARD: usize = NEXT_DRAWN_SHARD.fetch_add(1, Ordering::Relaxed) & (DRAWN_SHARDS - 1);
++}
++
++#[inline(always)]
++pub(crate) fn record_drawn() {
++    let shard = DRAWN_SHARD.with(|s| *s);
++    DRAWN_SHARDED[shard].0.fetch_add(1, Ordering::Relaxed);
++}
++
++pub(crate) fn drawn_total() -> u64 {
++    DRAWN_SHARDED.iter().map(|s| s.0.load(Ordering::Relaxed)).sum()
++}
++
+ pub(crate) static PASSES: AtomicU64 = AtomicU64::new(0);
+ 
+-/// The jobs of one pass.
+-const JOBS: u32 = 256;
++/// The jobs of one pass (1024 records = 16 KiB indirect scratch, 16 waves of
++/// 64 threads saturating all 10 SMs on GP106 while cutting `Wait::ClampAfter`
++/// pipeline barriers by up to 4x in dense indirect-mesh scenes).
++const JOBS: u32 = 1024;
+ /// The bytes of its table in upload memory: the count, 12 bytes of
+ /// nothing, then 16 a job.
+ const TABLE: u64 = 16 + 16 * JOBS as u64;
+ /// The bytes of a converted record's place: one draw record.
+ pub(crate) const SLOT: u32 = 16;
+-/// The host copies one pass can read.
+-const SOURCES: usize = 4;
++/// The host copies one pass can read (8 SRVs + jobs SRV + dst UAV = 20 root
++/// DWORDs, avoiding premature batch breaks across interleaved indirect pools).
++const SOURCES: usize = 8;
+ 
+-/// The conversion pass. Per job: the source (0-3), the record's word in
++/// The conversion pass. Per job: the source (0-7), the record's word in
+ /// it, the word of its place in the pass's output, the vertices a group.
+ /// A record over the most a dispatch runs is a slot the title has not
+ /// filled (it leaves all ones there): it draws nothing, as the argument
+@@ -155,13 +178,19 @@ StructuredBuffer<uint> src0 : register(t0);
+ StructuredBuffer<uint> src1 : register(t1);
+ StructuredBuffer<uint> src2 : register(t2);
+ StructuredBuffer<uint> src3 : register(t3);
+-StructuredBuffer<uint4> jobs : register(t4);
++StructuredBuffer<uint> src4 : register(t4);
++StructuredBuffer<uint> src5 : register(t5);
++StructuredBuffer<uint> src6 : register(t6);
++StructuredBuffer<uint> src7 : register(t7);
++StructuredBuffer<uint4> jobs : register(t8);
+ RWStructuredBuffer<uint> dst : register(u0);
+ uint load(uint source, uint at) {
+-    if (source == 0) return src0[at];
+-    if (source == 1) return src1[at];
+-    if (source == 2) return src2[at];
+-    return src3[at];
++    if (source < 4u) {
++        if (source < 2u) return source == 0u ? src0[at] : src1[at];
++        return source == 2u ? src2[at] : src3[at];
++    }
++    if (source < 6u) return source == 4u ? src4[at] : src5[at];
++    return source == 6u ? src6[at] : src7[at];
+ }
+ [numthreads(64, 1, 1)]
+ void main(uint3 id : SV_DispatchThreadID) {
+@@ -244,7 +273,18 @@ fn make() -> windows::core::Result<Pass> {
+     let srv = |register| crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, register);
+     let root = crate::host::root_signature_from_params(
+         device,
+-        &[srv(0), srv(1), srv(2), srv(3), srv(4), crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0)],
++        &[
++            srv(0),
++            srv(1),
++            srv(2),
++            srv(3),
++            srv(4),
++            srv(5),
++            srv(6),
++            srv(7),
++            srv(8),
++            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
++        ],
+     )?;
+     // SAFETY: the blob's own bytes.
+     unsafe {
+@@ -292,29 +332,46 @@ pub(crate) struct Batch {
+ 
+ struct Jobs {
+     keys: Vec<(u32, u32, u32)>,
+-    // Upper bound on every word seen for each of the four input buffers.
++    // Lazy O(1) lookup table populated only once an out-of-order/repeated word
++    // appears, keeping monotonic batches allocation- and hash-free while
++    // avoiding O(JOBS) linear scans on repeated indirect records.
++    index: Option<crate::host::FastMap<(u32, u32, u32), u16>>,
++    // Upper bound on every word seen for each input buffer.
+     high: [u32; SOURCES],
+ }
+ 
+ impl Jobs {
+     fn new() -> Self {
+-        Self { keys: Vec::with_capacity(32), high: [0; SOURCES] }
++        Self { keys: Vec::with_capacity(64), index: None, high: [0; SOURCES] }
+     }
+ 
+-    /// Sequential records skip scanning all previous jobs. Repeated and
+-    /// out-of-order records still compare the full key, even at capacity.
++    /// Sequential records skip hashing and scanning all previous jobs.
++    /// Repeated and out-of-order records resolve in O(1) via the lazy index.
+     #[inline]
+     fn slot(&mut self, source: u32, word: u32, vertices: u32) -> Option<(usize, bool)> {
+         let high = &mut self.high[source as usize];
+         let key = (source, word, vertices);
+-        if word <= *high && let Some(i) = self.keys.iter().position(|k| *k == key) {
+-            return Some((i, false));
++        if word <= *high && !self.keys.is_empty() {
++            let map = self.index.get_or_insert_with(|| {
++                let mut m = crate::host::FastMap::default();
++                m.reserve(self.keys.len().max(64));
++                for (i, &k) in self.keys.iter().enumerate() {
++                    m.insert(k, i as u16);
++                }
++                m
++            });
++            if let Some(&i) = map.get(&key) {
++                return Some((usize::from(i), false));
++            }
+         }
+         let i = self.keys.len();
+         if i == JOBS as usize {
+             return None;
+         }
+         self.keys.push(key);
++        if let Some(map) = &mut self.index {
++            map.insert(key, i as u16);
++        }
+         *high = (*high).max(word);
+         Some((i, true))
+     }
+@@ -365,14 +422,14 @@ impl Batch {
+             for (i, source) in sources.into_iter().enumerate() {
+                 l.SetComputeRootShaderResourceView(i as u32, source);
+             }
+-            l.SetComputeRootShaderResourceView(4, jobs_gpu);
+-            l.SetComputeRootUnorderedAccessView(5, out);
++            l.SetComputeRootShaderResourceView(SOURCES as u32, jobs_gpu);
++            l.SetComputeRootUnorderedAccessView(SOURCES as u32 + 1, out);
+             l.Dispatch(JOBS / 64, 1, 1);
+         }
+         crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
+         let passes = PASSES.fetch_add(1, Ordering::Relaxed) + 1;
+         if passes.is_power_of_two() || passes.is_multiple_of(50_000) {
+-            let drawn = DRAWN.load(Ordering::Relaxed);
++            let drawn = drawn_total();
+             tracing::info!(
+                 passes,
+                 drawn,
+@@ -415,14 +472,14 @@ impl Batch {
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{JOBS, Jobs, PASCAL_HANGS, SLOT, TABLE};
++    use super::{JOBS, Jobs, PASCAL_HANGS, SLOT, SOURCE, SOURCES, TABLE, drawn_total, record_drawn};
+ 
+     #[test]
+     fn jobs_match_linear_lookup_including_when_full() {
+         let mut jobs = Jobs::new();
+         let mut linear = Vec::new();
+-        for i in 0..1024u32 {
+-            let key = ((i / 2) % 4, (i * 13) % 172, if i % 7 == 0 { 96 } else { 64 });
++        for i in 0..4096u32 {
++            let key = ((i / 2) % SOURCES as u32, (i * 13) % 419, if i % 7 == 0 { 96 } else { 64 });
+             let expected = if let Some(old) = linear.iter().position(|k| *k == key) {
+                 Some((old, false))
+             } else if linear.len() == JOBS as usize {
+@@ -442,11 +499,14 @@ mod tests {
+     fn increasing_words_skip_no_reused_job() {
+         let mut jobs = Jobs::new();
+         for i in 0..JOBS {
+-            assert_eq!(jobs.slot(0, i * 3, 96), Some((i as usize, true)));
++            assert_eq!(jobs.slot((i as usize % SOURCES) as u32, i * 3, 96), Some((i as usize, true)));
+         }
++        // Strictly monotonic words must not materialize the lazy hash map.
++        assert!(jobs.index.is_none());
+         for i in (0..JOBS).rev() {
+-            assert_eq!(jobs.slot(0, i * 3, 96), Some((i as usize, false)));
++            assert_eq!(jobs.slot((i as usize % SOURCES) as u32, i * 3, 96), Some((i as usize, false)));
+         }
++        assert!(jobs.index.is_some());
+     }
+ 
+     #[test]
+@@ -462,5 +522,28 @@ mod tests {
+         assert_eq!(JOBS % 64, 0);
+         assert_eq!(TABLE, 16 + 16 * u64::from(JOBS));
+         assert_eq!(SLOT, 16);
++        assert_eq!(SOURCES, 8);
++    }
++
++    #[test]
++    fn corner_conversion_shader_compiles_under_cs_5_1() {
++        let code = crate::host::compile(SOURCE, windows::core::s!("main"), windows::core::s!("cs_5_1"))
++            .expect("8-source corner conversion shader must compile under cs_5_1");
++        assert!(!code.is_empty());
++    }
++
++    #[test]
++    fn sharded_drawn_counts_sum_exact_across_threads() {
++        let before = drawn_total();
++        std::thread::scope(|s| {
++            for _ in 0..4 {
++                s.spawn(|| {
++                    for _ in 0..250 {
++                        record_drawn();
++                    }
++                });
++            }
++        });
++        assert!(drawn_total() >= before + 1000);
+     }
+ }
+diff --git a/crates/larp-gpu/src/pipeline/host.rs b/crates/larp-gpu/src/pipeline/host.rs
+index 198ff646..600b7270 100644
+--- a/crates/larp-gpu/src/pipeline/host.rs
++++ b/crates/larp-gpu/src/pipeline/host.rs
+@@ -829,6 +829,13 @@ pub(crate) struct HostPipeline {
+     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+     /// Precomputed `(root_param, dword_index)` for `USER_GROUP_BASE` on compute pipelines.
+     pub(crate) group_base: Option<(u32, u32)>,
++    /// Precomputed: whether any stage writes UAV/global memory (ends an open
++    /// `meshemu::Batch` without re-walking `stages` on every indirect draw).
++    pub(crate) corner_stores: bool,
++    /// Cached non-zero corner vertex count from `meshemu::corner(&self.pso)`
++    /// (`0` until ready so late background builds still upgrade `0 -> N`, then
++    /// served lock-free without crossing the `d3d12.dll` FFI boundary).
++    pub(crate) corner_vertices: std::sync::atomic::AtomicU32,
+ }
+ 
+ /// Logs a pipeline that gets no host pipeline, once per reason.
+@@ -843,6 +850,22 @@ fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<HostPipeline>
+ }
+ 
+ impl HostPipeline {
++    /// Cached corner vertex count for mesh pipelines under `meshemu`.
++    /// Queries `d3d12.dll` only while `0` so late background conversions upgrade
++    /// cleanly, then serves the immutable non-zero count via a Relaxed load.
++    #[inline]
++    pub(crate) fn corner_vertices(&self) -> u32 {
++        let cached = self.corner_vertices.load(std::sync::atomic::Ordering::Relaxed);
++        if cached != 0 {
++            return cached;
++        }
++        let v = crate::meshemu::corner(&self.pso);
++        if v != 0 {
++            self.corner_vertices.store(v, std::sync::atomic::Ordering::Relaxed);
++        }
++        v
++    }
++
+     /// A host pipeline for vertex and pixel shaders with the graphics
+     /// state `g`, or for one compute shader. With `quad`, the quad mask
+     /// variant of the graphics one (`super::quad_pipeline`).
+@@ -1229,6 +1252,10 @@ impl HostPipeline {
+                 let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
+                 Some((param, word.index))
+             });
++            let corner_stores = bound.iter().any(|stage| {
++                let t = stage.translated();
++                t.stores || t.stores_by_address
++            });
+             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
+             let root_unk = root.cast::<windows::core::IUnknown>().ok();
+             return Some(HostPipeline {
+@@ -1251,6 +1278,8 @@ impl HostPipeline {
+                 quad_stage: false,
+                 card_name: std::sync::OnceLock::new(),
+                 group_base,
++                corner_stores,
++                corner_vertices: std::sync::atomic::AtomicU32::new(0),
+             });
+         }
+         let Some(g) = g else {
+@@ -1311,6 +1340,10 @@ impl HostPipeline {
+             };
+             tracing::trace!(?shaders, "host mesh pipeline: made");
+             crate::host::name(&pso, || format!("{shaders:?}"));
++            let corner_stores = bound.iter().any(|stage| {
++                let t = stage.translated();
++                t.stores || t.stores_by_address
++            });
+             let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
+             let root_unk = root.cast::<windows::core::IUnknown>().ok();
+             return Some(HostPipeline {
+@@ -1333,6 +1366,8 @@ impl HostPipeline {
+                 quad_stage: quad_stage.is_some(),
+                 card_name: std::sync::OnceLock::new(),
+                 group_base: None,
++                corner_stores,
++                corner_vertices: std::sync::atomic::AtomicU32::new(0),
+             });
+         }
+ 
+@@ -1472,6 +1507,10 @@ impl HostPipeline {
+             "host pipeline: graphics state"
+         );
+         let (inputs, input_ranges) = input_layout(if zero_gs_rect { Vec::new() } else { g.elements() });
++        let corner_stores = bound.iter().any(|stage| {
++            let t = stage.translated();
++            t.stores || t.stores_by_address
++        });
+         let pso_unk = pso.cast::<windows::core::IUnknown>().ok();
+         let root_unk = root.cast::<windows::core::IUnknown>().ok();
+         Some(HostPipeline {
+@@ -1499,6 +1538,8 @@ impl HostPipeline {
+             quad_stage: quad_stage.is_some(),
+             card_name: std::sync::OnceLock::new(),
+             group_base: None,
++            corner_stores,
++            corner_vertices: std::sync::atomic::AtomicU32::new(0),
+             state: {
+                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
+                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
+diff --git a/crates/larp-gpu/src/texture.rs b/crates/larp-gpu/src/texture.rs
+index 76adb74b..6b2dfd24 100644
+--- a/crates/larp-gpu/src/texture.rs
++++ b/crates/larp-gpu/src/texture.rs
+@@ -285,43 +285,41 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
+         }
+     };
+     let keep_srv = crate::barriers::keep_srv_layout();
+-    let source_copy = crate::resource::host_side(source).map(|(copy, _)| copy);
+-    // Fast path: when `placed` was already copied in this list and `source`
+-    // has not been written since, return without taking the `entries` lock or
+-    // building brackets.
+-    if !list.needs_alias_copy(placed as usize, source_copy.as_ref()) {
++    let Some(to_copy) = crate::resource::host_copy(placed) else {
++        return false;
++    };
++    let Some((from_copy, _)) = crate::resource::host_side(source) else {
++        return false;
++    };
++    // Fast path: when `placed` was already copied in this list and `source`'s
++    // last use and write generation match what `placed` last copied, return
++    // without taking the `entries` lock or building brackets.
++    if !list.needs_alias_copy(placed as usize, Some(&to_copy), Some(&from_copy)) {
+         return true;
+     }
+     // Bracket `source` to `LAYOUT_COPY_SOURCE` around the read when
+     // `LARP_KEEP_SRV_LAYOUT=1` preserves `LAYOUT_SHADER_RESOURCE`. Check this
+     // before mutating `first_use` / `uses` so a skipped copy is never treated
+     // as up to date by later draws in the same list.
+-    let (to_copy, back_from_copy, source_is_dsr) = if let Some(copy) = &source_copy {
+-        match crate::barriers::bracket_in_list(list, copy, crate::barriers::ACCESS_COPY_SOURCE) {
++    let (to_copy_barriers, back_from_copy, source_is_dsr) =
++        match crate::barriers::bracket_in_list(list, &from_copy, crate::barriers::ACCESS_COPY_SOURCE) {
+             Some(triple) => triple,
+             None => return false,
+-        }
++        };
++    let first = list.first_use(placed as usize);
++    // Refresh on first use and whenever `source`'s write generation changes
++    // (`larpcity/larp#6697`): an intervening direct SRV read of `source` must
++    // not hide a write that happened after the last alias copy.
++    const DEPTH_READ: u32 = 0x20;
++    const SHADER_READ: u32 = 0x40 | 0x80;
++    let state = if keep_srv && from_copy.rest().is_none() {
++        if source_is_dsr { DEPTH_READ } else { SHADER_READ }
+     } else {
+-        (Vec::new(), Vec::new(), false)
++        COPY_SOURCE
+     };
+-    let first = list.first_use(placed as usize);
+-    // Copied at the list's first use of the view and again after a write
+-    // of the source in the list (its last use is then another than this
+-    // read). The copy stands where the title reads the view: the source in
+-    // a layout shaders read it in, which holds a copy's read
+-    // (`crate::barriers`); the view's own texture is one the title does
+-    // not track, in the common layout, which holds the copy's write.
+-    let written = source_copy.as_ref().is_some_and(|copy| {
+-        const DEPTH_READ: u32 = 0x20;
+-        const SHADER_READ: u32 = 0x40 | 0x80;
+-        let state = if keep_srv && copy.rest().is_none() {
+-            if source_is_dsr { DEPTH_READ } else { SHADER_READ }
+-        } else {
+-            COPY_SOURCE
+-        };
+-        list.uses(source, copy, state)
+-    });
+-    if !first && !written {
++    let written = list.uses(source, &from_copy, state);
++    let (alias_dirty, write_epoch) = list.alias_write_epoch(&to_copy, &from_copy);
++    if !first && !written && !alias_dirty {
+         return true;
+     }
+     crate::list::uses(list, placed, COPY_DEST);
+@@ -334,10 +332,11 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
+             // SAFETY: an open list and live compatible resources (`from` is
+             // bracketed to COPY_SOURCE when needed, `to` is in COMMON / COPY_DEST).
+             unsafe {
+-                crate::barriers::record_textures(&list.list, &to_copy);
++                crate::barriers::record_textures(&list.list, &to_copy_barriers);
+                 list.list.CopyResource(to, from);
+                 crate::barriers::record_textures(&list.list, &back_from_copy);
+             }
++            list.alias_refreshed(&to_copy, &from_copy, write_epoch);
+             return true;
+         }
+         AliasPlan::Through(through) => {
+@@ -405,7 +404,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
+     // SAFETY: an open list and live resources; the buffer is as big as
+     // the footprints and rests in the common state between copies.
+     unsafe {
+-        crate::barriers::record_textures(&list.list, &to_copy);
++        crate::barriers::record_textures(&list.list, &to_copy_barriers);
+         list.list
+             .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
+         for (index, (of_written, _)) in through.parts.iter().enumerate() {
+@@ -422,6 +421,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
+         list.list
+             .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
+     }
++    list.alias_refreshed(&to_copy, &from_copy, write_epoch);
+     list.keep(&through.buffer);
+     true
+ }

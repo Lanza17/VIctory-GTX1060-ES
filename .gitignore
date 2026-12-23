@@ -71,9 +71,14 @@
 *.7z
 *.rar
 
-# Editor / OS noise
+# Editor / OS / Swarm scratch noise
 .vs/
 .idea/
 *.swp
 Thumbs.db
 .DS_Store
+__pycache__/
+*.pyc
+/wt/
+/swarm/logs/
+/swarm/bus/

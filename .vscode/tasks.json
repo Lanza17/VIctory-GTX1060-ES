@@ -1,0 +1,26 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Bench: Python Unit Tests (no .pyc)",
+      "type": "shell",
+      "command": "python -B -m unittest discover -s pascalvodka-aura/bench -p \"test_*.py\" -v",
+      "group": { "kind": "test", "isDefault": true },
+      "problemMatcher": []
+    },
+    {
+      "label": "Swarm: Bootstrap Agents (WhatIf)",
+      "type": "shell",
+      "command": "pwsh -NoProfile -File ./scripts/Bootstrap-SwarmAgents.ps1 -WhatIf -IncludeProfilers",
+      "group": "none",
+      "problemMatcher": []
+    },
+    {
+      "label": "Rollback: Preview Total (WhatIf)",
+      "type": "shell",
+      "command": "pwsh -NoProfile -File ./scripts/Rollback-Total.ps1 -WhatIf",
+      "group": "none",
+      "problemMatcher": []
+    }
+  ]
+}
