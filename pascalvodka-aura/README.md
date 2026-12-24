@@ -102,7 +102,9 @@ Integración optimizada para **NVIDIA GeForce GTX 1060 6 GB** (arquitectura Pasc
    - **`Jugar-PascalVODKA-2560x1080-Ultrawide.cmd`** *(Principal recomendado 21:9 — GTX 1060 6 GB)*: `FSR 0.48` + **`MVFG 2x`** (`TURN_RESET=3°`), carga ultra-rápida `v2.7` (`1m 14s` en NVMe), noche clara, colores naturales, anti-pop-in.
    - **`Jugar-PascalVODKA-2560x1080-CeroGhosting-Nativo.cmd`** *(0% Ghosting 21:9)*: **TAAU nativo de Rockstar `0.50`** (`v0.8.1`), sin Frame Generation, imagen ultra limpia.
    - **`Jugar-PascalVODKA-2560x1080-MaxFPS.cmd`**: `FSR 0.42` + `MVFG 3x` (`TURN_RESET=4°`), máximos FPS.
-   - **`Jugar-PascalVODKA-GTX1060-1Clic.cmd`** (`1920×1080` `MVFG 2x`), **`Paced60.cmd`** (`1600×900` `MVFG 2x`), **`MaxFPS.cmd`** (`1280×720` `MVFG 3x`).
+   - **`Jugar-PascalVODKA-GTX1060-1Clic.cmd`** (`1920×1080` `MVFG 2x`): uncapped native presents, with no title frame-rate cap or pacing grid.
+   - **`Jugar-PascalVODKA-GTX1060-Paced60.cmd`** (`1600×900` `MVFG 2x`): a `30 FPS` real-frame cap and pacing target (nominally `60 FPS` generated output when render throughput allows; not a guarantee).
+   - **`Jugar-PascalVODKA-GTX1060-MaxFPS.cmd`** (`1280×720` `MVFG 3x`).
 
 > **Nota Windows 10 / Windows 11 < 24H2:** cambiá `LARP_AGILITY=0` a `LARP_AGILITY=1` en el `.cmd`.
 

@@ -50,7 +50,6 @@ set "LARP_FRAME_GENERATION=2x"
 set "LARP_FG_HUDLESS=1"
 set "LARP_FG_TURN_RESET=4"
 set "LARP_SKIP_SHADOW_MESH=all"
-set "LARP_FRAME_RATE=60"
 rem Vanguard Pascal v2.5 (PascalVODKA v0.8.1 + Anti-Ghosting + Noche Clara + Streaming Rapido)
 set "LARP_AMBIENT_TEMPORAL=1"
 set "LARP_EXP_AMBIENT_CLEAN=1"
@@ -70,8 +69,7 @@ set "LARP_HEAT_HAZE=0"
 set "LARP_CROWD_DENSITY=0.45"
 set "LARP_TRAFFIC_DENSITY=0.45"
 
-rem AURA Even Pacing + Anti-Pop-In LOD + Streaming Boost (si el juego sigue en HDD, descomenta LARP_DSTORAGE_CACHE_ALL=1)
-set "LARP_EVEN_PACING=1"
+rem Uncapped mode: no title frame-rate cap or frame-pacing grid.
 set "LARP_DYN_LOD=24,30,0.45,0.85"
 set "LARP_INFLATE_CACHE_MB=512"
 set "LARP_DSTORAGE_WORKERS=3"
